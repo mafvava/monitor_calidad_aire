@@ -1,7 +1,7 @@
-
 import csv
 import math
 import os
+import sys
 import tkinter as tk
 from tkinter import ttk, messagebox
 from datetime import datetime
@@ -11,7 +11,7 @@ from comunicacion import ComunicacionSerial
 
 
 # ============================================================
-# PALETA Y CONFIGURACION
+# PALETA Y CONFIGURACIÓN
 # ============================================================
 
 BG = "#06111d"
@@ -20,33 +20,44 @@ PANEL_2 = "#0e2236"
 PANEL_3 = "#102a42"
 BORDER = "#183b55"
 TEXT = "#e8f2ff"
-MUTED = "#91a9c2"
+MUTED = "#8aa4be"
 BLUE = "#13b9ff"
 CYAN = "#16d9e8"
 GREEN = "#19e58b"
+ORANGE = "#ff8c38"
 RED = "#ff4568"
 YELLOW = "#ffbd35"
 PURPLE = "#b86bff"
-FONT = "Segoe UI"
+FONT = "Helvetica Neue" if sys.platform == "darwin" else "Segoe UI"
+
+GAS_PROFILES = {
+    "General": 1600,
+    "Alcohol": 1400,
+    "Acetona": 1350,
+    "Gas": 1200,
+    "Cigarro": 1500
+}
 
 
 class AirMonitorApp:
 
     def __init__(self, root):
         self.root = root
-        self.root.title("Monitor de Calidad del Aire | ESP32")
-        self.root.geometry("1540x960")
-        self.root.minsize(1180, 760)
+        self.root.title("Monitor Didáctico de Calidad del Aire | ESP32 · MQ-2")
+        self.root.geometry("1160x640")
+        self.root.minsize(960, 540)
         self.root.configure(bg=BG)
 
-        # Comunicación
         self.serial = ComunicacionSerial()
         self.connected = False
         self.running = True
+        self.serial_buffer = ""
+        self._poll_job = None
 
-        # Variables del sistema
+        # Escala directa: 0 = aire limpio (BUENA), 4095 = gas máximo (MALA)
         self.mode = "AUTO"
-        self.threshold = 1800
+        self.threshold = 1600
+        self.target_gas = "General"
 
         self.gases = 0
         self.temperature = 0.0
@@ -60,34 +71,76 @@ class AirMonitorApp:
         self.general_state = "ESPERANDO"
         self.last_update = "--:--:--"
 
-        # Variables de interfaz
         self.port = tk.StringVar()
         self.threshold_var = tk.IntVar(value=self.threshold)
 
-        self.history = deque(maxlen=120)
-        self.events = deque(maxlen=100)
+        self.history = deque(maxlen=240)
+        self.active_section = "Panel"
 
-        self.active_section = "Inicio"
-        self.bottom_tab = "Gráficas en tiempo real"
+        # Estado de animaciones didácticas
+        self.anim_tick = 0
+        self.fan_angle = 0.0
+        self._last_actuator_snapshot = None
 
         self.chart_canvases = {}
-        self.actuator_labels = {}
+        self.chart_hover_x = {}
+        self.profile_canvases = {}
+        self.actuator_canvases = {}
+        self.sensor_cards = {}
+        self._gauge_geom = None
 
         self._configure_style()
         self._build_shell()
-        self._show_section("Inicio")
+        self._show_section("Panel")
 
-        self._animate()
         self._poll_serial()
-
         self.root.protocol("WM_DELETE_WINDOW", self._close)
 
     # ========================================================
-    # ESTILO
+    # UTILIDADES
     # ========================================================
 
-    def _configure_style(self):
+    @staticmethod
+    def _alive(widget):
+        return widget is not None and widget.winfo_exists()
 
+    @staticmethod
+    def _adc_to_voltage(adc_val):
+        return (max(0, min(4095, adc_val)) / 4095.0) * 3.3
+
+    def _make_btn(self, parent, text, command, bg, fg=TEXT, hover_bg=None, font=(FONT, 9, "bold"),
+                  padx=8, pady=4, anchor="center", border=BORDER):
+        btn = tk.Label(
+            parent,
+            text=text,
+            bg=bg,
+            fg=fg,
+            font=font,
+            padx=padx,
+            pady=pady,
+            anchor=anchor,
+            cursor="hand2",
+            highlightbackground=border,
+            highlightthickness=1,
+            bd=0
+        )
+        btn._base_bg = bg
+        btn._hover_bg = hover_bg or bg
+        btn.bind("<Button-1>", lambda e: command())
+        btn.bind("<Enter>", lambda e, w=btn: w.configure(bg=w._hover_bg))
+        btn.bind("<Leave>", lambda e, w=btn: w.configure(bg=w._base_bg))
+        return btn
+
+    @staticmethod
+    def _style_btn(btn, bg, fg, hover_bg=None, border=None):
+        btn._base_bg = bg
+        btn._hover_bg = hover_bg or bg
+        cfg = {"bg": bg, "fg": fg}
+        if border is not None:
+            cfg["highlightbackground"] = border
+        btn.configure(**cfg)
+
+    def _configure_style(self):
         style = ttk.Style()
         style.theme_use("clam")
 
@@ -101,7 +154,6 @@ class AirMonitorApp:
             lightcolor=BORDER,
             darkcolor=BORDER
         )
-
         style.map(
             "Dark.TCombobox",
             fieldbackground=[("readonly", PANEL_2)],
@@ -113,11 +165,10 @@ class AirMonitorApp:
             background=PANEL,
             foreground=TEXT,
             fieldbackground=PANEL,
-            rowheight=30,
+            rowheight=22,
             borderwidth=0,
             font=(FONT, 9)
         )
-
         style.configure(
             "Treeview.Heading",
             background=PANEL_3,
@@ -125,33 +176,16 @@ class AirMonitorApp:
             font=(FONT, 9, "bold"),
             relief="flat"
         )
-
         style.map(
             "Treeview",
             background=[("selected", "#12517a")],
             foreground=[("selected", "white")]
         )
 
-    def _panel(self, parent, bg=PANEL, border=BORDER, radius=16):
+    def _panel(self, parent, bg=PANEL, border=BORDER):
+        return tk.Frame(parent, bg=bg, highlightbackground=border, highlightthickness=1, bd=0)
 
-        return tk.Frame(
-            parent,
-            bg=bg,
-            highlightbackground=border,
-            highlightthickness=1,
-            bd=0
-        )
-
-    def _label(
-        self,
-        parent,
-        text,
-        size=10,
-        color=TEXT,
-        weight="normal",
-        **kwargs
-    ):
-
+    def _label(self, parent, text, size=10, color=TEXT, weight="normal", **kwargs):
         return tk.Label(
             parent,
             text=text,
@@ -162,904 +196,657 @@ class AirMonitorApp:
         )
 
     # ========================================================
-    # ESTRUCTURA GENERAL
+    # ESTRUCTURA BASE CON CABECERA AMPLIADA
     # ========================================================
 
     def _build_shell(self):
-
-        self.root.grid_columnconfigure(1, weight=1)
+        self.root.grid_columnconfigure(0, weight=1)
         self.root.grid_rowconfigure(1, weight=1)
 
-        # Barra superior
-        self.topbar = tk.Frame(
-            self.root,
-            bg="#081725",
-            height=82,
-            highlightbackground=BORDER,
-            highlightthickness=1
-        )
+        topbar = tk.Frame(self.root, bg="#081725", height=58, highlightbackground=BORDER, highlightthickness=1)
+        topbar.grid(row=0, column=0, sticky="ew")
+        topbar.grid_propagate(False)
+        topbar.grid_columnconfigure(2, weight=1)
 
-        self.topbar.grid(
-            row=0,
-            column=0,
-            columnspan=2,
-            sticky="ew"
-        )
+        logo = tk.Canvas(topbar, width=38, height=38, bg="#081725", highlightthickness=0)
+        logo.grid(row=0, column=0, padx=(10, 8), pady=10)
+        logo.create_oval(2, 2, 36, 36, fill="#063c39", outline=GREEN, width=2.2)
+        logo.create_oval(11, 10, 27, 28, fill=GREEN, outline="")
 
-        self.topbar.grid_propagate(False)
-        self.topbar.grid_columnconfigure(1, weight=1)
+        self._label(topbar, "AIR MONITOR · ESP32", 14, TEXT, "bold").grid(row=0, column=1, sticky="w", padx=(0, 16))
 
-        logo = tk.Canvas(
-            self.topbar,
-            width=62,
-            height=62,
-            bg="#081725",
-            highlightthickness=0
-        )
+        nav_bar = tk.Frame(topbar, bg="#081725")
+        nav_bar.grid(row=0, column=2, sticky="w")
 
-        logo.grid(
-            row=0,
-            column=0,
-            padx=(18, 10),
-            pady=9
-        )
-
-        logo.create_oval(
-            5, 5, 57, 57,
-            fill="#063c39",
-            outline=GREEN,
-            width=2
-        )
-
-        logo.create_oval(
-            17, 15, 45, 47,
-            fill=GREEN,
-            outline=""
-        )
-
-        logo.create_polygon(
-            23, 39, 29, 22, 43, 17, 37, 34,
-            fill="#063c39",
-            outline=""
-        )
-
-        title_box = tk.Frame(
-            self.topbar,
-            bg="#081725"
-        )
-
-        title_box.grid(
-            row=0,
-            column=1,
-            sticky="w"
-        )
-
-        self._label(
-            title_box,
-            "Monitor de Calidad del Aire",
-            19,
-            TEXT,
-            "bold"
-        ).pack(anchor="w")
-
-        self._label(
-            title_box,
-            "ESP32  •  Sistema de monitoreo en tiempo real",
-            9,
-            MUTED
-        ).pack(anchor="w")
+        self.nav_buttons = {}
+        for name, symbol in [
+            ("Panel", "◈"),
+            ("Gráficas", "⌁"),
+            ("Datos", "▤")
+        ]:
+            btn = self._make_btn(
+                nav_bar,
+                text=f"{symbol} {name}",
+                command=lambda n=name: self._show_section(n),
+                bg="#0a1f32",
+                fg="#b7c9dc",
+                hover_bg="#103453",
+                font=(FONT, 11, "bold"),
+                padx=18,
+                pady=7,
+                border="#153550"
+            )
+            btn.pack(side="left", padx=(0, 6))
+            self.nav_buttons[name] = btn
 
         self.connection_badge = tk.Label(
-            self.topbar,
-            text="●  Desconectado",
-            bg="#102b35",
-            fg=YELLOW,
-            font=(FONT, 9, "bold"),
-            padx=12,
-            pady=8
+            topbar, text="● OFF", bg="#102b35", fg=YELLOW, font=(FONT, 10, "bold"), padx=11, pady=5
         )
-
-        self.connection_badge.grid(
-            row=0,
-            column=2,
-            padx=(8, 10),
-            pady=18
-        )
+        self.connection_badge.grid(row=0, column=3, padx=6, pady=10)
 
         self.port_combo = ttk.Combobox(
-            self.topbar,
+            topbar,
             textvariable=self.port,
             values=self._available_ports(),
-            width=12,
+            width=22,
             state="normal",
             style="Dark.TCombobox",
             font=(FONT, 10)
         )
+        self.port_combo.grid(row=0, column=4, padx=4, pady=10, ipady=3)
+        if self.port_combo["values"]:
+            self.port.set(self.port_combo["values"][0])
 
-        self.port_combo.grid(
-            row=0,
-            column=3,
-            padx=6,
-            pady=18,
-            ipady=5
+        self._make_btn(
+            topbar, "↻", self._refresh_ports, "#102b35", CYAN, "#173d4b", (FONT, 11, "bold"), padx=11, pady=4
+        ).grid(row=0, column=5, padx=(0, 6), pady=10)
+
+        self.connect_button = self._make_btn(
+            topbar, "Conectar", self._toggle_connection, "#075d91", "white", "#087dbb",
+            (FONT, 10, "bold"), padx=16, pady=6, border=CYAN
         )
+        self.connect_button.grid(row=0, column=6, padx=(0, 10), pady=10)
 
-        self.connect_button = tk.Button(
-            self.topbar,
-            text="Conectar",
-            command=self._toggle_connection,
-            bg="#075d91",
-            fg="white",
-            activebackground="#087dbb",
-            activeforeground="white",
-            relief="flat",
-            font=(FONT, 9, "bold"),
-            padx=16,
-            pady=9,
-            cursor="hand2"
-        )
-
-        self.connect_button.grid(
-            row=0,
-            column=4,
-            padx=(4, 18),
-            pady=18
-        )
-
-        # Navegación lateral
-        self.sidebar = tk.Frame(
-            self.root,
-            bg="#081725",
-            width=170,
-            highlightbackground=BORDER,
-            highlightthickness=1
-        )
-
-        self.sidebar.grid(
-            row=1,
-            column=0,
-            sticky="ns"
-        )
-
-        self.sidebar.grid_propagate(False)
-
-        self._label(
-            self.sidebar,
-            "NAVEGACIÓN",
-            8,
-            "#64839f",
-            "bold"
-        ).pack(
-            anchor="w",
-            padx=20,
-            pady=(24, 14)
-        )
-
-        self.nav_buttons = {}
-
-        for name, symbol in [
-            ("Inicio", "⌂"),
-            ("Gráficas", "⌁"),
-            ("Historial", "▤"),
-            ("Configuración", "⚙"),
-            ("Acerca de", "ⓘ")
-        ]:
-
-            btn = tk.Button(
-                self.sidebar,
-                text=f"  {symbol}    {name}",
-                anchor="w",
-                command=lambda n=name: self._show_section(n),
-                bg="#081725",
-                fg="#b7c9dc",
-                activebackground="#103453",
-                activeforeground=TEXT,
-                relief="flat",
-                bd=0,
-                font=(FONT, 10, "bold"),
-                padx=13,
-                pady=16,
-                cursor="hand2"
-            )
-
-            btn.pack(
-                fill="x",
-                padx=9,
-                pady=3
-            )
-
-            self.nav_buttons[name] = btn
-
-        self._label(
-            self.sidebar,
-            "SISTEMA",
-            8,
-            "#64839f",
-            "bold"
-        ).pack(
-            anchor="w",
-            padx=20,
-            pady=(30, 8)
-        )
-
-        self.sidebar_status = self._label(
-            self.sidebar,
-            "●  ESP32 desconectado",
-            8,
-            MUTED,
-            justify="left"
-        )
-
-        self.sidebar_status.pack(
-            anchor="w",
-            padx=20
-        )
-
-        # Área de contenido con scroll
-        content_container = tk.Frame(
-            self.root,
-            bg=BG
-        )
-
-        content_container.grid(
-            row=1,
-            column=1,
-            sticky="nsew"
-        )
-
-        content_container.grid_rowconfigure(0, weight=1)
-        content_container.grid_columnconfigure(0, weight=1)
-
-        self.content_canvas = tk.Canvas(
-            content_container,
-            bg=BG,
-            highlightthickness=0,
-            borderwidth=0
-        )
-
-        self.content_canvas.grid(
-            row=0,
-            column=0,
-            sticky="nsew"
-        )
-
-        self.content_scrollbar = ttk.Scrollbar(
-            content_container,
-            orient="vertical",
-            command=self.content_canvas.yview
-        )
-
-        self.content_scrollbar.grid(
-            row=0,
-            column=1,
-            sticky="ns"
-        )
-
-        self.content_canvas.configure(
-            yscrollcommand=self.content_scrollbar.set
-        )
-
-        self.content = tk.Frame(
-            self.content_canvas,
-            bg=BG
-        )
-
-        self.content_window = self.content_canvas.create_window(
-            (0, 0),
-            window=self.content,
-            anchor="nw"
-        )
-
-        self.content.bind(
-            "<Configure>",
-            self._update_scroll_region
-        )
-
-        self.content_canvas.bind(
-            "<Configure>",
-            self._resize_content
-        )
-
-        self.content_canvas.bind_all(
-            "<MouseWheel>",
-            self._on_mousewheel
-        )
-
-    def _update_scroll_region(self, event=None):
-
-        self.content_canvas.configure(
-            scrollregion=self.content_canvas.bbox("all")
-        )
-
-    def _resize_content(self, event):
-
-        self.content_canvas.itemconfigure(
-            self.content_window,
-            width=event.width
-        )
-
-    def _on_mousewheel(self, event):
-
-        if not self.content_canvas.winfo_exists():
-            return
-
-        self.content_canvas.yview_scroll(
-            int(-event.delta / 120),
-            "units"
-        )
+        self.content = tk.Frame(self.root, bg=BG)
+        self.content.grid(row=1, column=0, sticky="nsew")
+        self.content.grid_rowconfigure(0, weight=1)
+        self.content.grid_columnconfigure(0, weight=1)
 
     def _available_ports(self):
-
         try:
             from serial.tools import list_ports
-
-            return [
-                port.device
-                for port in list_ports.comports()
-            ]
-
+            return [p.device for p in list_ports.comports()]
         except Exception:
             return []
 
-    def _clear_content(self):
+    def _refresh_ports(self):
+        ports = self._available_ports()
+        self.port_combo["values"] = ports
+        if ports:
+            self.port.set(ports[0])
+
+    def _show_section(self, section):
+        self.active_section = section
+
+        for name, button in self.nav_buttons.items():
+            if name == section:
+                self._style_btn(button, bg="#0b4770", fg="#ffffff", hover_bg="#0d5788", border=CYAN)
+            else:
+                self._style_btn(button, bg="#0a1f32", fg="#b7c9dc", hover_bg="#103453", border="#153550")
 
         for child in self.content.winfo_children():
             child.destroy()
 
-        self.chart_canvases = {}
-        self.actuator_labels = {}
+        self.chart_canvases.clear()
+        self.chart_hover_x.clear()
+        self.profile_canvases.clear()
+        self.actuator_canvases.clear()
+        self.sensor_cards.clear()
+        self._gauge_geom = None
+        self._last_actuator_snapshot = None
 
-    def _show_section(self, section):
-
-        self.active_section = section
-
-        for name, button in self.nav_buttons.items():
-
-            if name == section:
-                button.configure(
-                    bg="#0b4770",
-                    fg="#ffffff"
-                )
-            else:
-                button.configure(
-                    bg="#081725",
-                    fg="#b7c9dc"
-                )
-
-        self._clear_content()
-
-        self.content_canvas.yview_moveto(0)
-
-        if section == "Inicio":
+        if section == "Panel":
             self._build_home()
-
         elif section == "Gráficas":
             self._build_graphs_page()
-
-        elif section == "Historial":
+        else:
             self._build_history_page()
 
-        elif section == "Configuración":
-            self._build_settings_page()
+    # ========================================================
+    # DIBUJOS DIDÁCTICOS DE SUSTANCIAS (ESCALABLES Y GRANDES)
+    # ========================================================
 
-        else:
-            self._build_about_page()
+    def _draw_substance_icon(self, canvas, name, active):
+        if not self._alive(canvas):
+            return
+        canvas.delete("all")
+        w = max(canvas.winfo_width(), 90)
+        h = max(canvas.winfo_height(), 90)
+        cx = w / 2
+        cy = h * 0.42
+        s = min(w, h) / 62.0
+
+        bg_col = "#0d3b5c" if active else "#0b1c2d"
+        border_col = CYAN if active else BORDER
+        canvas.configure(bg=bg_col, highlightbackground=border_col)
+
+        if name == "General":
+            canvas.create_oval(cx - 18 * s, cy - 7 * s, cx - 2 * s, cy + 9 * s, fill=CYAN, outline="")
+            canvas.create_oval(cx - 9 * s, cy - 14 * s, cx + 11 * s, cy + 6 * s, fill="#7ceeff", outline="")
+            canvas.create_oval(cx + 2 * s, cy - 7 * s, cx + 18 * s, cy + 9 * s, fill=CYAN, outline="")
+            canvas.create_rectangle(cx - 11 * s, cy + 1 * s, cx + 11 * s, cy + 9 * s, fill=CYAN, outline="")
+
+        elif name == "Alcohol":
+            canvas.create_rectangle(cx - 5 * s, cy - 17 * s, cx + 5 * s, cy - 9 * s, fill="#9cc3e0", outline="")
+            canvas.create_polygon(
+                cx - 5 * s, cy - 9 * s, cx + 5 * s, cy - 9 * s,
+                cx + 14 * s, cy + 12 * s, cx - 14 * s, cy + 12 * s,
+                fill="#143a56", outline=BLUE, width=max(2, int(1.6 * s))
+            )
+            canvas.create_polygon(
+                cx - 9 * s, cy + 1 * s, cx + 9 * s, cy + 1 * s,
+                cx + 13 * s, cy + 11 * s, cx - 13 * s, cy + 11 * s,
+                fill=BLUE, outline=""
+            )
+            canvas.create_oval(cx + 13 * s, cy - 12 * s, cx + 18 * s, cy - 6 * s, fill=CYAN, outline="")
+
+        elif name == "Acetona":
+            canvas.create_rectangle(
+                cx - 10 * s, cy - 8 * s, cx + 10 * s, cy + 12 * s,
+                fill="#2e1d47", outline=PURPLE, width=max(2, int(1.6 * s))
+            )
+            canvas.create_rectangle(cx - 5 * s, cy - 15 * s, cx + 5 * s, cy - 8 * s, fill=PURPLE, outline="")
+            canvas.create_arc(
+                cx - 9 * s, cy - 22 * s, cx - 2 * s, cy - 13 * s,
+                start=0, extent=180, style="arc", outline="#d8a8ff", width=max(2, int(1.6 * s))
+            )
+            canvas.create_arc(
+                cx + 2 * s, cy - 24 * s, cx + 9 * s, cy - 15 * s,
+                start=0, extent=180, style="arc", outline="#d8a8ff", width=max(2, int(1.6 * s))
+            )
+
+        elif name == "Gas":
+            canvas.create_rectangle(
+                cx - 8 * s, cy - 2 * s, cx + 8 * s, cy + 14 * s,
+                fill="#1f4968", outline=CYAN, width=max(2, int(1.6 * s))
+            )
+            canvas.create_rectangle(cx - 5 * s, cy - 6 * s, cx + 4 * s, cy - 2 * s, fill="#b0c7dc", outline="")
+            canvas.create_polygon(
+                cx, cy - 21 * s, cx + 7 * s, cy - 11 * s, cx, cy - 6 * s, cx - 7 * s, cy - 11 * s,
+                fill=ORANGE, outline=""
+            )
+            canvas.create_oval(cx - 3 * s, cy - 15 * s, cx + 3 * s, cy - 7 * s, fill=CYAN, outline="")
+
+        elif name == "Cigarro":
+            canvas.create_rectangle(cx - 18 * s, cy + 2 * s, cx - 6 * s, cy + 8 * s, fill="#d99b52", outline="")
+            canvas.create_rectangle(cx - 6 * s, cy + 2 * s, cx + 12 * s, cy + 8 * s, fill="#e8f2ff", outline="")
+            canvas.create_rectangle(cx + 12 * s, cy + 2 * s, cx + 17 * s, cy + 8 * s, fill=RED, outline="")
+            canvas.create_arc(
+                cx + 10 * s, cy - 14 * s, cx + 19 * s, cy + 1 * s,
+                start=270, extent=180, style="arc", outline=MUTED, width=max(2, int(1.6 * s))
+            )
+            canvas.create_arc(
+                cx + 12 * s, cy - 22 * s, cx + 21 * s, cy - 10 * s,
+                start=90, extent=180, style="arc", outline=MUTED, width=max(2, int(1.6 * s))
+            )
+
+        font_sz = max(9, min(13, int(9 * s)))
+        canvas.create_text(
+            cx, h - max(14, int(12 * s)),
+            text=name.upper(),
+            fill="#ffffff" if active else TEXT,
+            font=(FONT, font_sz, "bold")
+        )
+
+    def _select_gas_profile(self, profile_name):
+        if profile_name not in GAS_PROFILES:
+            return
+
+        self.target_gas = profile_name
+        new_thresh = GAS_PROFILES[profile_name]
+        self.threshold = new_thresh
+        self.threshold_var.set(new_thresh)
+
+        thresh_lbl = getattr(self, "threshold_value", None)
+        if self._alive(thresh_lbl):
+            thresh_lbl.configure(text=f"{self.threshold}")
+
+        if "gases" in self.sensor_cards and self._alive(self.sensor_cards["gases"]["unit"]):
+            volt = self._adc_to_voltage(self.gases)
+            self.sensor_cards["gases"]["unit"].configure(text=f"{volt:.2f}V · {self.target_gas}")
+
+        for name, c in self.profile_canvases.items():
+            self._draw_substance_icon(c, name, name == self.target_gas)
+
+        self._update_gauge_needle()
+
+        if self.connected:
+            self._send(f"THRESHOLD,{4095 - self.threshold}")
 
     # ========================================================
-    # PANEL PRINCIPAL
+    # DIBUJOS DE ACTUADORES (BOCINA/EXTRACTOR ANIMADOS, LEDS FIJOS ENCENDIDOS)
+    # ========================================================
+
+    def _draw_actuator_icon(self, canvas, key, active):
+        if not self._alive(canvas):
+            return
+        canvas.delete("all")
+        w = max(canvas.winfo_width(), 100)
+        h = max(canvas.winfo_height(), 120)
+        cx = w / 2
+        cy = h * 0.42
+        s = min(w, h) / 68.0
+
+        colors = {"buzzer": BLUE, "fan": CYAN, "green": GREEN, "red": RED}
+        glow_colors = {"buzzer": "#0d3554", "fan": "#0b3d4a", "green": "#093e2c", "red": "#471425"}
+        labels = {"buzzer": "BOCINA", "fan": "EXTRACTOR", "green": "LED VERDE", "red": "LED ROJO"}
+        accent = colors[key]
+
+        canvas.configure(
+            bg=glow_colors[key] if active else "#0b1c2d",
+            highlightbackground=accent if active else BORDER
+        )
+
+        phase = (self.anim_tick % 20) / 20.0
+
+        if key == "buzzer":
+            bx = cx - 4 * s if active else cx
+            if active:
+                for wave_i in range(3):
+                    prog = (phase + wave_i / 3.0) % 1.0
+                    rad = (6 + prog * 18) * s
+                    w_col = CYAN if prog < 0.65 else BLUE
+                    canvas.create_arc(
+                        bx - 1 * s, cy - rad, bx + 6 * s + rad, cy + rad,
+                        start=-50, extent=100, style="arc",
+                        outline=w_col, width=max(2, int((2.8 - prog * 1.4) * s))
+                    )
+            canvas.create_rectangle(
+                bx - 16 * s, cy - 7 * s, bx - 8 * s, cy + 7 * s,
+                fill=accent if active else MUTED, outline=""
+            )
+            canvas.create_polygon(
+                bx - 8 * s, cy - 7 * s, bx + 4 * s, cy - 16 * s, bx + 4 * s, cy + 16 * s, bx - 8 * s, cy + 7 * s,
+                fill=accent if active else MUTED, outline=""
+            )
+
+        elif key == "fan":
+            if active:
+                ring_r = (21 + 2.5 * math.sin(phase * 2 * math.pi)) * s
+                canvas.create_oval(
+                    cx - ring_r, cy - ring_r, cx + ring_r, cy + ring_r,
+                    outline=BLUE, width=max(1, int(1.5 * s)), dash=(4, 3)
+                )
+            canvas.create_oval(
+                cx - 20 * s, cy - 20 * s, cx + 20 * s, cy + 20 * s,
+                outline=accent if active else MUTED, width=max(2, int(2.2 * s))
+            )
+            for b in range(4):
+                ang = math.radians(self.fan_angle + b * 90)
+                ang_l = ang - 0.28
+                ang_r = ang + 0.28
+                tip_r = 16 * s
+                mid_r = 10 * s
+                canvas.create_polygon(
+                    cx, cy,
+                    cx + mid_r * math.cos(ang_l), cy + mid_r * math.sin(ang_l),
+                    cx + tip_r * math.cos(ang), cy + tip_r * math.sin(ang),
+                    cx + mid_r * math.cos(ang_r), cy + mid_r * math.sin(ang_r),
+                    fill=accent if active else MUTED, outline=""
+                )
+            canvas.create_oval(
+                cx - 5 * s, cy - 5 * s, cx + 5 * s, cy + 5 * s,
+                fill=TEXT if active else MUTED, outline=""
+            )
+
+        elif key in ("green", "red"):
+            if active:
+                outer_glow = 23 * s
+                inner_glow = 17.5 * s
+                canvas.create_oval(
+                    cx - outer_glow, cy - outer_glow, cx + outer_glow, cy + outer_glow,
+                    outline=accent, width=max(1, int(1.5 * s))
+                )
+                canvas.create_oval(
+                    cx - inner_glow, cy - inner_glow, cx + inner_glow, cy + inner_glow,
+                    outline=TEXT, width=max(1, int(1.5 * s))
+                )
+            canvas.create_line(
+                cx - 5 * s, cy + 10 * s, cx - 5 * s, cy + 20 * s,
+                fill=MUTED, width=max(2, int(2.2 * s))
+            )
+            canvas.create_line(
+                cx + 5 * s, cy + 10 * s, cx + 5 * s, cy + 20 * s,
+                fill=MUTED, width=max(2, int(2.2 * s))
+            )
+            canvas.create_arc(
+                cx - 12 * s, cy - 16 * s, cx + 12 * s, cy + 10 * s,
+                start=0, extent=180, fill=accent if active else "#173147",
+                outline=TEXT if active else accent, width=max(2, int(1.8 * s))
+            )
+            canvas.create_rectangle(
+                cx - 13 * s, cy - 3 * s, cx + 13 * s, cy + 10 * s,
+                fill=accent if active else "#173147",
+                outline=TEXT if active else accent, width=max(2, int(1.8 * s))
+            )
+            if active:
+                canvas.create_oval(
+                    cx - 5 * s, cy - 9 * s, cx + 2 * s, cy - 2 * s,
+                    fill=TEXT, outline=""
+                )
+
+        lbl_sz = max(9, min(13, int(9 * s)))
+        st_sz = max(8, min(11, int(7.5 * s)))
+        canvas.create_text(cx, h - max(24, int(20 * s)), text=labels[key], fill=TEXT, font=(FONT, lbl_sz, "bold"))
+        canvas.create_text(
+            cx, h - max(10, int(8 * s)),
+            text="ENCENDIDO" if active else "APAGADO",
+            fill=accent if active else MUTED,
+            font=(FONT, st_sz, "bold")
+        )
+
+    # ========================================================
+    # PANEL PRINCIPAL (CERO ESPACIOS VACÍOS)
     # ========================================================
 
     def _build_home(self):
-
-        page = tk.Frame(
-            self.content,
-            bg=BG
-        )
-
-        page.grid(
-            row=0,
-            column=0,
-            sticky="nsew",
-            padx=17,
-            pady=15
-        )
-
+        page = tk.Frame(self.content, bg=BG)
+        page.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
         page.grid_columnconfigure(0, weight=1)
+        page.grid_rowconfigure(1, weight=1)
 
-        heading = tk.Frame(
-            page,
-            bg=BG
-        )
-
-        heading.grid(
-            row=0,
-            column=0,
-            sticky="ew",
-            pady=(0, 12)
-        )
-
-        self._label(
-            heading,
-            "Panel principal",
-            17,
-            TEXT,
-            "bold"
-        ).pack(side="left")
-
-        self._label(
-            heading,
-            "MONITOREO ACTIVO  •  ESP32 DEVKIT",
-            8,
-            CYAN,
-            "bold"
-        ).pack(
-            side="right",
-            pady=6
-        )
-
-        # Tarjetas de sensores
-        cards = tk.Frame(
-            page,
-            bg=BG
-        )
-
-        cards.grid(
-            row=1,
-            column=0,
-            sticky="ew",
-            pady=(0, 14)
-        )
-
+        cards = tk.Frame(page, bg=BG)
+        cards.grid(row=0, column=0, sticky="ew", pady=(0, 4))
         for i in range(4):
-            cards.grid_columnconfigure(
-                i,
-                weight=1,
-                uniform="sensor"
-            )
+            cards.grid_columnconfigure(i, weight=1, uniform="sensor")
 
-        self.sensor_cards = {}
+        self.sensor_cards = {
+            "gases": self._sensor_card(cards, 0, "MQ-2", "0", f"0.00V · {self.target_gas}", CYAN, "gases", 4095),
+            "temp": self._sensor_card(cards, 1, "TEMP", "0.0", "°C", BLUE, "temp", 50),
+            "hum": self._sensor_card(cards, 2, "HUM", "0.0", "%", PURPLE, "hum", 100),
+            "state": self._sensor_card(cards, 3, "ESTADO", "ESPERANDO", "AUTO", GREEN, None, 1)
+        }
 
-        self.sensor_cards["gases"] = self._sensor_card(
-            cards,
-            0,
-            "GASES  ·  MQ-135",
-            "0",
-            "ADC",
-            CYAN,
-            "◉"
-        )
+        main_row = tk.Frame(page, bg=BG)
+        main_row.grid(row=1, column=0, sticky="nsew")
+        main_row.grid_columnconfigure(0, weight=5, uniform="col_split")
+        main_row.grid_columnconfigure(1, weight=6, uniform="col_split")
+        main_row.grid_rowconfigure(0, weight=1)
 
-        self.sensor_cards["temp"] = self._sensor_card(
-            cards,
-            1,
-            "TEMPERATURA  ·  DHT11",
-            "0.0",
-            "°C",
-            BLUE,
-            "♨"
-        )
+        # Columna Izquierda: Tacómetro centrado en medio
+        gauge_panel = self._panel(main_row, "#081827")
+        gauge_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 2))
+        gauge_panel.grid_rowconfigure(1, weight=1)
+        gauge_panel.grid_columnconfigure(0, weight=1)
 
-        self.sensor_cards["hum"] = self._sensor_card(
-            cards,
-            2,
-            "HUMEDAD  ·  DHT11",
-            "0.0",
-            "%",
-            PURPLE,
-            "◌"
-        )
+        g_head = tk.Frame(gauge_panel, bg="#081827")
+        g_head.grid(row=0, column=0, sticky="ew", padx=10, pady=(6, 0))
+        self._label(g_head, "CALIDAD DEL AIRE", 10, MUTED, "bold").pack(side="left")
+        self.gauge_badge_lbl = self._label(g_head, "SIN DATOS", 10, MUTED, "bold")
+        self.gauge_badge_lbl.pack(side="right")
 
-        self.sensor_cards["state"] = self._sensor_card(
-            cards,
-            3,
-            "ESTADO GENERAL",
-            "ESPERANDO",
-            "",
-            GREEN,
-            "✓"
-        )
+        self.gauge = tk.Canvas(gauge_panel, bg="#081827", highlightthickness=0)
+        self.gauge.grid(row=1, column=0, sticky="nsew", padx=2, pady=2)
+        self.gauge.bind("<Configure>", lambda e: self._draw_gauge())
 
-        # Zona central
-        center = tk.Frame(
-            page,
-            bg=BG
-        )
-
-        center.grid(
-            row=2,
-            column=0,
-            sticky="ew",
-            pady=(0, 13)
-        )
-
-        center.grid_columnconfigure(0, weight=4)
-        center.grid_columnconfigure(1, weight=5)
-        center.grid_columnconfigure(2, weight=3)
-
-        # Indicador de calidad
-        self.gauge_panel = self._panel(
-            center,
-            "#081827"
-        )
-
-        self.gauge_panel.grid(
-            row=0,
-            column=0,
-            sticky="nsew",
-            padx=(0, 8)
-        )
-
-        self._label(
-            self.gauge_panel,
-            "CALIDAD DEL AIRE",
-            10,
-            MUTED,
-            "bold"
-        ).pack(
-            anchor="w",
-            padx=18,
-            pady=(15, 0)
-        )
-
-        self.gauge = tk.Canvas(
-            self.gauge_panel,
-            bg="#081827",
-            height=210,
-            highlightthickness=0
-        )
-
-        self.gauge.pack(
-            fill="both",
-            expand=True,
-            padx=8,
-            pady=2
-        )
-
-        self._draw_gauge()
-
-        # Controles
-        self.control_panel = self._panel(
-            center,
-            "#081827"
-        )
-
-        self.control_panel.grid(
-            row=0,
-            column=1,
-            sticky="nsew",
-            padx=8
-        )
-
-        self._build_controls(self.control_panel)
-
-        # Representación del equipo
-        self.device_panel = self._panel(
-            center,
-            "#081827"
-        )
-
-        self.device_panel.grid(
-            row=0,
-            column=2,
-            sticky="nsew",
-            padx=(8, 0)
-        )
-
-        self._build_device_visual(self.device_panel)
-
-        # Panel inferior
-        bottom = self._panel(
-            page,
-            "#081827"
-        )
-
-        bottom.grid(
-            row=3,
-            column=0,
-            sticky="ew"
-        )
-
-        bottom.grid_columnconfigure(0, weight=1)
-
-        tabbar = tk.Frame(
-            bottom,
-            bg="#081827"
-        )
-
-        tabbar.grid(
-            row=0,
-            column=0,
-            sticky="ew",
-            padx=12,
-            pady=(10, 5)
-        )
-
-        self.bottom_tabs = {}
-
-        for tab in [
-            "Gráficas en tiempo real",
-            "Historial de datos",
-            "Estadísticas"
-        ]:
-
-            button = tk.Button(
-                tabbar,
-                text=tab,
-                command=lambda t=tab: self._select_bottom_tab(t),
-                bg="#0d2940" if tab == self.bottom_tab else "#081827",
-                fg=CYAN if tab == self.bottom_tab else MUTED,
-                activebackground="#0d2940",
-                activeforeground=TEXT,
-                relief="flat",
-                font=(FONT, 9, "bold"),
-                padx=13,
-                pady=8,
-                cursor="hand2"
-            )
-
-            button.pack(
-                side="left",
-                padx=(0, 5)
-            )
-
-            self.bottom_tabs[tab] = button
-
-        self.bottom_area = tk.Frame(
-            bottom,
-            bg="#081827"
-        )
-
-        self.bottom_area.grid(
-            row=1,
-            column=0,
-            sticky="ew",
-            padx=12,
-            pady=(0, 10)
-        )
-
-        self._render_bottom_tab()
-
-        # Pie
-        footer = tk.Frame(
-            page,
-            bg=BG
-        )
-
-        footer.grid(
-            row=4,
-            column=0,
-            sticky="ew",
-            pady=(8, 0)
-        )
-
-        self.footer_time = self._label(
-            footer,
-            "◷  Última actualización: --:--:--",
-            8,
-            MUTED
-        )
-
-        self.footer_time.pack(side="left")
-
-        self.footer_records = self._label(
-            footer,
-            "▤  Registros: 0",
-            8,
-            MUTED
-        )
-
-        self.footer_records.pack(side="right")
+        # Columna Derecha: Sustancias y Actuadores ocupando toda la altura
+        control_panel = self._panel(main_row, "#081827")
+        control_panel.grid(row=0, column=1, sticky="nsew", padx=(2, 0))
+        self._build_controls(control_panel)
 
         self._update_dashboard()
         self._update_mode_buttons()
 
-    def _sensor_card(
-        self,
-        parent,
-        column,
-        title,
-        value,
-        unit,
-        accent,
-        symbol
-    ):
-
-        card = self._panel(
-            parent,
-            "#0b1b2b"
-        )
-
-        card.grid(
-            row=0,
-            column=column,
-            sticky="nsew",
-            padx=5
-        )
-
-        card.configure(height=112)
+    def _sensor_card(self, parent, column, title, value, unit, accent, spark_key, max_val):
+        card = self._panel(parent, "#0b1b2b")
+        pad_l = 0 if column == 0 else 2
+        pad_r = 0 if column == 3 else 2
+        card.grid(row=0, column=column, sticky="nsew", padx=(pad_l, pad_r))
+        card.configure(height=70)
         card.grid_propagate(False)
 
-        top = tk.Frame(
-            card,
-            bg="#0b1b2b"
-        )
+        top = tk.Frame(card, bg="#0b1b2b")
+        top.pack(fill="x", padx=9, pady=(4, 0))
+        self._label(top, title, 9, MUTED, "bold").pack(side="left")
+        unit_label = self._label(top, unit, 9, accent, "bold")
+        unit_label.pack(side="right")
 
-        top.pack(
-            fill="x",
-            padx=13,
-            pady=(12, 3)
-        )
+        mid = tk.Frame(card, bg="#0b1b2b")
+        mid.pack(fill="both", expand=True, padx=9, pady=(0, 1))
+        value_label = self._label(mid, value, 17, TEXT, "bold")
+        value_label.pack(side="left")
 
-        tk.Label(
-            top,
-            text=symbol,
-            bg="#102d45",
-            fg=accent,
-            font=(FONT, 18, "bold"),
-            width=2,
-            height=1
-        ).pack(
-            side="left",
-            padx=(0, 9)
-        )
+        spark = tk.Canvas(mid, height=22, bg="#0b1b2b", highlightthickness=0)
+        spark.pack(side="right", fill="x", expand=True, padx=(8, 0))
 
-        self._label(
-            top,
-            title,
-            8,
-            MUTED,
-            "bold"
-        ).pack(side="left")
-
-        value_label = self._label(
-            card,
-            value,
-            20,
-            TEXT,
-            "bold"
-        )
-
-        value_label.pack(
-            anchor="w",
-            padx=15,
-            pady=(2, 0)
-        )
-
-        unit_label = self._label(
-            card,
-            unit,
-            8,
-            accent
-        )
-
-        unit_label.pack(
-            anchor="w",
-            padx=17
-        )
-
-        bar = tk.Canvas(
-            card,
-            height=5,
-            bg="#172b3e",
-            highlightthickness=0
-        )
-
-        bar.pack(
-            fill="x",
-            padx=14,
-            pady=(7, 0)
-        )
-
-        bar.create_rectangle(
-            0, 0, 120, 5,
-            fill=accent,
-            outline=""
-        )
+        bar = tk.Canvas(card, height=4, bg="#172b3e", highlightthickness=0)
+        bar.pack(fill="x", padx=9, pady=(0, 4))
 
         return {
-            "card": card,
             "value": value_label,
             "unit": unit_label,
-            "accent": accent
+            "spark": spark,
+            "bar": bar,
+            "accent": accent,
+            "spark_key": spark_key,
+            "max_val": max_val
         }
 
+    def _update_sensor_card_visuals(self):
+        if not self.sensor_cards:
+            return
+
+        vals = {"gases": self.gases, "temp": self.temperature, "hum": self.humidity}
+
+        for key, card in self.sensor_cards.items():
+            bar = card.get("bar")
+            spark = card.get("spark")
+            accent = card["accent"]
+            s_key = card["spark_key"]
+            max_v = card["max_val"]
+
+            if self._alive(bar):
+                bar.delete("all")
+                bw = max(bar.winfo_width(), 140)
+                if s_key in vals:
+                    pct = min(max(vals[s_key] / max_v, 0.0), 1.0)
+                    bar_color = RED if (s_key == "gases" and self.gases >= self.threshold) else accent
+                    bar.create_rectangle(0, 0, bw * pct, 4, fill=bar_color, outline="")
+                else:
+                    st_col = GREEN if self.general_state == "NORMAL" else RED if self.general_state == "ALERTA" else YELLOW
+                    bar.create_rectangle(0, 0, bw, 4, fill=st_col, outline="")
+
+            if self._alive(spark) and s_key in vals and len(self.history) >= 2:
+                spark.delete("all")
+                sw = max(spark.winfo_width(), 80)
+                sh = max(spark.winfo_height(), 20)
+                recent = [float(r[s_key]) for r in list(self.history)[-35:]]
+                pts = []
+                n1 = len(recent) - 1
+                for i, v in enumerate(recent):
+                    x = (i / n1) * (sw - 4) + 2
+                    norm = min(max(v / max_v, 0.0), 1.0)
+                    y = sh - 2 - norm * (sh - 4)
+                    pts.extend((x, y))
+                spark.create_line(*pts, fill=accent, width=1.6)
+                spark.create_oval(pts[-2] - 2.5, pts[-1] - 2.5, pts[-2] + 2.5, pts[-1] + 2.5, fill=TEXT, outline="")
+
     # ========================================================
-    # CONTROLES
+    # TACÓMETRO CENTRADO EN MEDIO Y SIN ESPACIOS VACÍOS
+    # ========================================================
+
+    def _evaluate_air_quality(self):
+        safe_thresh = max(self.threshold, 1)
+        ratio = min(max(self.gases / safe_thresh, 0.0), 1.0)
+
+        if not self.history:
+            return ratio, "ESPERANDO", MUTED
+        if ratio < 0.50:
+            return ratio, "BUENA", GREEN
+        if ratio < 0.80:
+            return ratio, "MODERADA", YELLOW
+        return ratio, "MALA", RED
+
+    def _draw_gauge(self):
+        gauge = getattr(self, "gauge", None)
+        if not self._alive(gauge):
+            return
+
+        gauge.delete("all")
+
+        w = max(gauge.winfo_width(), 280)
+        h = max(gauge.winfo_height(), 200)
+
+        cx = w / 2.0
+        r = min(w * 0.42, h * 0.58)
+        arc_width = max(18, int(r * 0.17))
+        cy = (h / 2.0) + (r * 0.42)
+
+        gauge.create_arc(
+            cx - r, cy - r, cx + r, cy + r,
+            start=0, extent=180, style="arc", outline="#13293d", width=arc_width
+        )
+        gauge.create_arc(
+            cx - r, cy - r, cx + r, cy + r,
+            start=90, extent=90, style="arc", outline=GREEN, width=arc_width
+        )
+        gauge.create_arc(
+            cx - r, cy - r, cx + r, cy + r,
+            start=36, extent=54, style="arc", outline=YELLOW, width=arc_width
+        )
+        gauge.create_arc(
+            cx - r, cy - r, cx + r, cy + r,
+            start=0, extent=36, style="arc", outline=RED, width=arc_width
+        )
+
+        for step in range(11):
+            frac = step / 10.0
+            ang = math.radians(180.0 - frac * 180.0)
+            r_in = r - arc_width * 0.65
+            r_out = r + arc_width * 0.65 if step in (0, 5, 8, 10) else r + arc_width * 0.35
+            gauge.create_line(
+                cx + r_in * math.cos(ang), cy - r_in * math.sin(ang),
+                cx + r_out * math.cos(ang), cy - r_out * math.sin(ang),
+                fill=BG, width=2
+            )
+
+        lbl_font = max(10, int(r * 0.065))
+        gauge.create_text(cx - r, cy + 18, text="BUENA", fill=GREEN, font=(FONT, lbl_font, "bold"))
+        gauge.create_text(cx, cy - r - arc_width * 1.15, text="MODERADA", fill=YELLOW, font=(FONT, lbl_font, "bold"))
+        gauge.create_text(cx + r, cy + 18, text="MALA", fill=RED, font=(FONT, lbl_font, "bold"))
+
+        needle_id = gauge.create_polygon(0, 0, 0, 0, 0, 0, 0, 0, fill=TEXT, outline="")
+        pivot_outer = gauge.create_oval(cx - 12, cy - 12, cx + 12, cy + 12, fill="#102d45", outline=MUTED, width=2.5)
+        pivot_inner = gauge.create_oval(cx - 5, cy - 5, cx + 5, cy + 5, fill=MUTED, outline="")
+        status_id = gauge.create_text(
+            cx, cy - r * 0.36, text="ESPERANDO", fill=MUTED,
+            font=(FONT, max(18, int(r * 0.12)), "bold")
+        )
+        sub_id = gauge.create_text(
+            cx, cy + 28, text="0%", fill=MUTED,
+            font=(FONT, max(11, int(r * 0.075)), "bold")
+        )
+
+        self._gauge_geom = {
+            "cx": cx,
+            "cy": cy,
+            "tip_len": r - arc_width * 0.30,
+            "needle_id": needle_id,
+            "pivot_outer": pivot_outer,
+            "pivot_inner": pivot_inner,
+            "status_id": status_id,
+            "sub_id": sub_id
+        }
+        self._update_gauge_needle()
+
+    def _update_gauge_needle(self):
+        gauge = getattr(self, "gauge", None)
+        if not self._alive(gauge):
+            return
+        if not self._gauge_geom:
+            self._draw_gauge()
+            return
+
+        g = self._gauge_geom
+        cx, cy, tip_len = g["cx"], g["cy"], g["tip_len"]
+        ratio, quality_text, quality_color = self._evaluate_air_quality()
+
+        needle_ang = math.radians(180.0 - ratio * 180.0)
+        cos_a, sin_a = math.cos(needle_ang), math.sin(needle_ang)
+        perp = needle_ang + math.pi / 2.0
+        cos_p, sin_p = math.cos(perp), math.sin(perp)
+
+        gauge.coords(
+            g["needle_id"],
+            cx + tip_len * cos_a, cy - tip_len * sin_a,
+            cx + 6 * cos_p, cy - 6 * sin_p,
+            cx - 12 * cos_a, cy + 12 * sin_a,
+            cx - 6 * cos_p, cy + 6 * sin_p
+        )
+        gauge.itemconfig(g["pivot_outer"], outline=quality_color)
+        gauge.itemconfig(g["pivot_inner"], fill=quality_color)
+        gauge.itemconfig(g["status_id"], text=quality_text, fill=quality_color)
+        gauge.itemconfig(g["sub_id"], text=f"{int(ratio * 100)}%")
+
+        badge = getattr(self, "gauge_badge_lbl", None)
+        if self._alive(badge):
+            badge.configure(text=quality_text, fg=quality_color)
+
+    # ========================================================
+    # CONTROLES ILUSTRADOS (GRID EXPANDIBLE SIN ESPACIOS VACÍOS)
     # ========================================================
 
     def _build_controls(self, parent):
+        self.profile_canvases.clear()
+        self.actuator_canvases.clear()
 
-        self.actuator_labels = {}
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(0, weight=0)
+        parent.grid_rowconfigure(1, weight=3)
+        parent.grid_rowconfigure(2, weight=0)
+        parent.grid_rowconfigure(3, weight=4)
 
-        self._label(
-            parent,
-            "✦  Modo de operación",
-            11,
-            TEXT,
-            "bold"
-        ).pack(
-            anchor="w",
-            padx=16,
-            pady=(14, 10)
+        modes = tk.Frame(parent, bg="#081827")
+        modes.grid(row=0, column=0, sticky="ew", padx=5, pady=(5, 3))
+
+        self.auto_btn = self._make_btn(
+            modes, "▶ AUTO", lambda: self._set_mode("AUTO"),
+            "#087c62", "white", "#0a9b75", (FONT, 10, "bold"), pady=6, border=GREEN
         )
+        self.auto_btn.pack(side="left", expand=True, fill="x", padx=(0, 3))
 
-        modes = tk.Frame(
-            parent,
-            bg="#081827"
+        self.manual_btn = self._make_btn(
+            modes, "✋ MANUAL", lambda: self._set_mode("MANUAL"),
+            "#10273e", TEXT, "#183b5c", (FONT, 10, "bold"), pady=6, border=BORDER
         )
+        self.manual_btn.pack(side="left", expand=True, fill="x", padx=(3, 0))
 
-        modes.pack(
-            fill="x",
-            padx=14
-        )
+        prof_row = tk.Frame(parent, bg="#081827")
+        prof_row.grid(row=1, column=0, sticky="nsew", padx=3, pady=2)
+        prof_row.grid_rowconfigure(0, weight=1)
 
-        self.auto_btn = tk.Button(
-            modes,
-            text="▶  Automático",
-            command=lambda: self._set_mode("AUTO"),
-            bg="#087c62",
-            fg="white",
-            activebackground="#0a9b75",
-            relief="flat",
-            font=(FONT, 9, "bold"),
-            pady=10,
-            cursor="hand2"
-        )
+        for idx, name in enumerate(GAS_PROFILES.keys()):
+            prof_row.grid_columnconfigure(idx, weight=1, uniform="sub_icon")
+            c = tk.Canvas(
+                prof_row, bg="#0b1c2d",
+                highlightbackground=CYAN if name == self.target_gas else BORDER,
+                highlightthickness=1, cursor="hand2"
+            )
+            c.grid(row=0, column=idx, sticky="nsew", padx=2)
+            c.bind("<Configure>", lambda _e, cv=c, n=name: self._draw_substance_icon(cv, n, n == self.target_gas))
+            c.bind("<Button-1>", lambda _e, n=name: self._select_gas_profile(n))
+            self.profile_canvases[name] = c
 
-        self.auto_btn.pack(
-            side="left",
-            expand=True,
-            fill="x",
-            padx=(0, 5)
-        )
-
-        self.manual_btn = tk.Button(
-            modes,
-            text="✋  Manual",
-            command=lambda: self._set_mode("MANUAL"),
-            bg="#122e48",
-            fg=TEXT,
-            activebackground="#1a4567",
-            relief="flat",
-            font=(FONT, 9, "bold"),
-            pady=10,
-            cursor="hand2"
-        )
-
-        self.manual_btn.pack(
-            side="left",
-            expand=True,
-            fill="x",
-            padx=(5, 0)
-        )
-
-        # Umbral
-        self._label(
-            parent,
-            "Umbral de gases",
-            9,
-            TEXT,
-            "bold"
-        ).pack(
-            anchor="w",
-            padx=16,
-            pady=(13, 4)
-        )
-
-        threshold_row = tk.Frame(
-            parent,
-            bg="#081827"
-        )
-
-        threshold_row.pack(
-            fill="x",
-            padx=16
-        )
+        thresh_row = tk.Frame(parent, bg="#081827")
+        thresh_row.grid(row=2, column=0, sticky="ew", padx=7, pady=3)
+        self._label(thresh_row, "UMBRAL", 9, MUTED, "bold").pack(side="left")
+        self.threshold_value = self._label(thresh_row, f"{self.threshold}", 10, CYAN, "bold")
+        self.threshold_value.pack(side="right")
 
         self.threshold_scale = tk.Scale(
-            threshold_row,
+            thresh_row,
             from_=100,
-            to=3000,
+            to=3500,
             orient="horizontal",
             variable=self.threshold_var,
             command=self._threshold_changed,
@@ -1069,1310 +856,331 @@ class AirMonitorApp:
             activebackground=GREEN,
             highlightthickness=0,
             bd=0,
-            showvalue=False,
-            length=220
+            showvalue=False
         )
+        self.threshold_scale.pack(side="left", fill="x", expand=True, padx=8)
 
-        self.threshold_scale.pack(
-            side="left",
-            fill="x",
-            expand=True
-        )
+        actuators = tk.Frame(parent, bg="#081827")
+        actuators.grid(row=3, column=0, sticky="nsew", padx=3, pady=(2, 5))
+        actuators.grid_rowconfigure(0, weight=1)
 
-        self.threshold_value = self._label(
-            threshold_row,
-            str(self.threshold),
-            10,
-            TEXT,
-            "bold"
-        )
+        for i, key in enumerate(["buzzer", "fan", "green", "red"]):
+            actuators.grid_columnconfigure(i, weight=1, uniform="act_icon")
 
-        self.threshold_value.pack(
-            side="right",
-            padx=(8, 0)
-        )
-
-        # Actuadores
-        self._label(
-            parent,
-            "♟  Actuadores",
-            9,
-            MUTED,
-            "bold"
-        ).pack(
-            anchor="w",
-            padx=16,
-            pady=(11, 6)
-        )
-
-        actuators = tk.Frame(
-            parent,
-            bg="#081827"
-        )
-
-        actuators.pack(
-            fill="both",
-            expand=True,
-            padx=12,
-            pady=(0, 12)
-        )
-
-        actuator_data = [
-            ("buzzer", "Buzzer", "◖", BLUE),
-            ("fan", "Ventilador", "✿", CYAN),
-            ("green", "LED verde", "●", GREEN),
-            ("red", "LED rojo", "●", RED)
-        ]
-
-        for i, (key, name, symbol, color) in enumerate(actuator_data):
-
-            actuators.grid_columnconfigure(
-                i,
-                weight=1,
-                uniform="act"
+            c = tk.Canvas(
+                actuators, bg="#0b1c2d",
+                highlightbackground=BORDER, highlightthickness=1, cursor="hand2"
             )
+            c.grid(row=0, column=i, sticky="nsew", padx=2)
+            c.bind("<Configure>", lambda _e, cv=c, k=key: self._draw_actuator_icon(cv, k, self._get_actuator_state(k)))
+            c.bind("<Button-1>", lambda _e, k=key: self._toggle_actuator(k))
+            self.actuator_canvases[key] = c
 
-            box = self._panel(
-                actuators,
-                "#0b1c2d"
-            )
-
-            box.grid(
-                row=0,
-                column=i,
-                sticky="nsew",
-                padx=3
-            )
-
-            self._label(
-                box,
-                symbol,
-                20,
-                color,
-                "bold"
-            ).pack(pady=(7, 0))
-
-            self._label(
-                box,
-                name,
-                8,
-                MUTED,
-                "bold"
-            ).pack(pady=(2, 4))
-
-            state = self._label(
-                box,
-                "OFF",
-                8,
-                MUTED,
-                "bold"
-            )
-
-            state.pack(pady=(0, 7))
-
-            self.actuator_labels[key] = state
-
-            button = tk.Button(
-                box,
-                text="Cambiar",
-                command=lambda k=key: self._toggle_actuator(k),
-                bg="#12324b",
-                fg=TEXT,
-                activebackground="#1b5278",
-                relief="flat",
-                font=(FONT, 7),
-                padx=5,
-                pady=3,
-                cursor="hand2"
-            )
-
-            button.pack(pady=(0, 7))
+    def _get_actuator_state(self, key):
+        return {
+            "buzzer": self.buzzer,
+            "fan": self.fan,
+            "green": self.led_green,
+            "red": self.led_red
+        }.get(key, 0)
 
     # ========================================================
-    # REPRESENTACIÓN DEL EQUIPO
-    # ========================================================
-
-    def _build_device_visual(self, parent):
-
-        self._label(
-            parent,
-            "UNIDAD DE MONITOREO",
-            9,
-            MUTED,
-            "bold"
-        ).pack(
-            anchor="w",
-            padx=13,
-            pady=(14, 0)
-        )
-
-        self.device_canvas = tk.Canvas(
-            parent,
-            bg="#081827",
-            highlightthickness=0,
-            height=260
-        )
-
-        self.device_canvas.pack(
-            fill="both",
-            expand=True,
-            padx=5,
-            pady=5
-        )
-
-        self._draw_device()
-
-    def _draw_device(self):
-
-        c = self.device_canvas
-        c.delete("all")
-
-        w = max(c.winfo_width(), 220)
-        h = max(c.winfo_height(), 250)
-
-        cx = w / 2
-
-        c.create_oval(
-            cx - 75, h - 57,
-            cx + 75, h - 28,
-            fill="#092c45",
-            outline=CYAN,
-            width=2
-        )
-
-        c.create_rectangle(
-            cx - 52, 75,
-            cx + 52, h - 48,
-            fill="#102d43",
-            outline="#4a7794",
-            width=2
-        )
-
-        c.create_rectangle(
-            cx - 43, 88,
-            cx + 43, h - 58,
-            fill="#0a1d2e",
-            outline="#254a65"
-        )
-
-        c.create_oval(
-            cx - 52, 58,
-            cx + 52, 91,
-            fill="#244c66",
-            outline="#8ab6d0",
-            width=2
-        )
-
-        c.create_oval(
-            cx - 39, 65,
-            cx + 39, 85,
-            fill="#112c43",
-            outline=CYAN,
-            width=2
-        )
-
-        c.create_rectangle(
-            cx - 35, 28,
-            cx + 35, 68,
-            fill="#34566c",
-            outline="#9bb5c7",
-            width=2
-        )
-
-        c.create_oval(
-            cx - 35, 19,
-            cx + 35, 39,
-            fill="#54758a",
-            outline="#b7d0df",
-            width=2
-        )
-
-        for y in range(112, int(h - 80), 15):
-
-            c.create_line(
-                cx - 34, y,
-                cx + 34, y,
-                fill="#3c6d8a",
-                width=2
-            )
-
-        c.create_oval(
-            cx - 17, h - 78,
-            cx + 17, h - 44,
-            fill="#0b4965",
-            outline=CYAN,
-            width=2
-        )
-
-        c.create_text(
-            cx,
-            h - 61,
-            text="ESP32",
-            fill=TEXT,
-            font=(FONT, 8, "bold")
-        )
-
-        c.create_text(
-            cx,
-            h - 12,
-            text="SISTEMA ACTIVO",
-            fill=GREEN,
-            font=(FONT, 8, "bold")
-        )
-
-    # ========================================================
-    # INDICADOR DE CALIDAD
-    # ========================================================
-
-    def _draw_gauge(self):
-
-        if not hasattr(self, "gauge"):
-            return
-
-        if not self.gauge.winfo_exists():
-            return
-
-        c = self.gauge
-        c.delete("all")
-        c.update_idletasks()
-
-        w = max(c.winfo_width(), 300)
-        h = max(c.winfo_height(), 190)
-
-        cx = w / 2
-        cy = h * 0.62
-
-        r = min(w * 0.34, h * 0.48)
-
-        for i in range(45):
-
-            start = 145 + i * (250 / 45)
-
-            color = (
-                GREEN if i < 17
-                else YELLOW if i < 31
-                else RED
-            )
-
-            c.create_arc(
-                cx - r,
-                cy - r,
-                cx + r,
-                cy + r,
-                start=start,
-                extent=4.2,
-                style="arc",
-                outline=color,
-                width=9
-            )
-
-        ratio = min(
-            max(self.gases / max(self.threshold, 1), 0),
-            1
-        )
-
-        angle = math.radians(145 + ratio * 250)
-
-        x2 = cx + (r - 15) * math.cos(angle)
-        y2 = cy - (r - 15) * math.sin(angle)
-
-        c.create_line(
-            cx,
-            cy,
-            x2,
-            y2,
-            fill=TEXT,
-            width=3,
-            arrow=tk.LAST
-        )
-
-        c.create_oval(
-            cx - 8,
-            cy - 8,
-            cx + 8,
-            cy + 8,
-            fill=CYAN,
-            outline=""
-        )
-
-        if self.general_state == "NORMAL":
-            label = "NORMAL"
-            color = GREEN
-
-        elif self.general_state == "ALERTA":
-            label = "ALERTA"
-            color = RED
-
-        else:
-            label = "ESPERANDO"
-            color = YELLOW
-
-        c.create_text(
-            cx,
-            cy + 22,
-            text="Calidad del aire",
-            fill=TEXT,
-            font=(FONT, 10, "bold")
-        )
-
-        c.create_text(
-            cx,
-            cy + 49,
-            text=label,
-            fill=color,
-            font=(FONT, 19, "bold")
-        )
-
-        c.create_text(
-            cx,
-            h - 10,
-            text=f"Lectura MQ-135: {self.gases}  |  Umbral: {self.threshold}",
-            fill=MUTED,
-            font=(FONT, 8)
-        )
-
-    # ========================================================
-    # PESTAÑAS INFERIORES
-    # ========================================================
-
-    def _select_bottom_tab(self, tab):
-
-        self.bottom_tab = tab
-
-        for name, button in self.bottom_tabs.items():
-
-            button.configure(
-                bg="#0d2940" if name == tab else "#081827",
-                fg=CYAN if name == tab else MUTED
-            )
-
-        self._render_bottom_tab()
-
-    def _render_bottom_tab(self):
-
-        for child in self.bottom_area.winfo_children():
-            child.destroy()
-
-        self.chart_canvases = {}
-
-        if self.bottom_tab == "Gráficas en tiempo real":
-
-            for i, (key, title, color, unit) in enumerate([
-                ("gases", "Gases (MQ-135)", YELLOW, "ADC"),
-                ("temp", "Temperatura (DHT11)", BLUE, "°C"),
-                ("hum", "Humedad (DHT11)", PURPLE, "%")
-            ]):
-
-                self.bottom_area.grid_columnconfigure(
-                    i,
-                    weight=1
-                )
-
-                panel = self._panel(
-                    self.bottom_area,
-                    "#0a1928"
-                )
-
-                panel.grid(
-                    row=0,
-                    column=i,
-                    sticky="nsew",
-                    padx=4
-                )
-
-                self._label(
-                    panel,
-                    f"●  {title}",
-                    8,
-                    color,
-                    "bold"
-                ).pack(
-                    anchor="w",
-                    padx=10,
-                    pady=(8, 0)
-                )
-
-                canvas = tk.Canvas(
-                    panel,
-                    height=150,
-                    bg="#0a1928",
-                    highlightthickness=0
-                )
-
-                canvas.pack(
-                    fill="both",
-                    expand=True,
-                    padx=5,
-                    pady=5
-                )
-
-                self.chart_canvases[key] = canvas
-
-                canvas.bind(
-                    "<Configure>",
-                    lambda event, k=key, col=color, u=unit:
-                    self._draw_chart(event.widget, k, col, u)
-                )
-
-                self._draw_chart(
-                    canvas,
-                    key,
-                    color,
-                    unit
-                )
-
-        elif self.bottom_tab == "Historial de datos":
-
-            self._build_compact_history(
-                self.bottom_area
-            )
-
-        else:
-
-            self._build_stats(
-                self.bottom_area
-            )
-
-    # ========================================================
-    # GRÁFICAS
-    # ========================================================
-
-    def _draw_chart(self, canvas, key, color, unit):
-
-        if not canvas.winfo_exists():
-            return
-
-        canvas.delete("all")
-        canvas.update_idletasks()
-
-        w = max(canvas.winfo_width(), 220)
-        h = max(canvas.winfo_height(), 130)
-
-        left = 48
-        right = w - 15
-        top = 18
-        bottom = h - 35
-
-        ranges = {
-            "gases": (0, 4095),
-            "temp": (0, 50),
-            "hum": (0, 100)
-        }
-
-        minimum, maximum = ranges[key]
-
-        # Cuadrícula y etiquetas verticales
-        for i in range(5):
-
-            value = maximum - (
-                (maximum - minimum) * i / 4
-            )
-
-            y = top + (
-                (bottom - top) * i / 4
-            )
-
-            canvas.create_line(
-                left,
-                y,
-                right,
-                y,
-                fill="#1b344a",
-                width=1
-            )
-
-            canvas.create_text(
-                left - 7,
-                y,
-                text=f"{value:.0f}",
-                anchor="e",
-                fill=MUTED,
-                font=(FONT, 7)
-            )
-
-        canvas.create_line(
-            left,
-            top,
-            left,
-            bottom,
-            fill=BORDER
-        )
-
-        canvas.create_line(
-            left,
-            bottom,
-            right,
-            bottom,
-            fill=BORDER
-        )
-
-        values = [
-            float(row[key])
-            for row in self.history
-        ]
-
-        if len(values) < 2:
-
-            canvas.create_text(
-                (left + right) / 2,
-                (top + bottom) / 2,
-                text="Esperando mediciones...",
-                fill=MUTED,
-                font=(FONT, 9)
-            )
-
-            return
-
-        # Limitar al rango del sensor
-        values = [
-            min(max(value, minimum), maximum)
-            for value in values
-        ]
-
-        points = []
-
-        for i, value in enumerate(values):
-
-            x = left + (
-                i * (right - left) / (len(values) - 1)
-            )
-
-            y = bottom - (
-                (value - minimum) /
-                (maximum - minimum)
-            ) * (bottom - top)
-
-            points.extend((x, y))
-
-        # Línea de mediciones
-        if len(points) >= 4:
-
-            canvas.create_line(
-                *points,
-                fill=color,
-                width=2,
-                smooth=True,
-                splinesteps=24
-            )
-
-        # Último punto
-        last_x = points[-2]
-        last_y = points[-1]
-
-        canvas.create_oval(
-            last_x - 4,
-            last_y - 4,
-            last_x + 4,
-            last_y + 4,
-            fill=color,
-            outline=""
-        )
-
-        # Horas de las mediciones
-        first_time = self.history[0]["time"]
-        last_time = self.history[-1]["time"]
-
-        canvas.create_text(
-            left,
-            bottom + 17,
-            text=first_time,
-            anchor="w",
-            fill=MUTED,
-            font=(FONT, 7)
-        )
-
-        canvas.create_text(
-            right,
-            bottom + 17,
-            text=last_time,
-            anchor="e",
-            fill=MUTED,
-            font=(FONT, 7)
-        )
-
-        # Valor actual
-        canvas.create_text(
-            right,
-            top - 8,
-            text=f"{values[-1]:.1f} {unit}",
-            anchor="e",
-            fill=color,
-            font=(FONT, 9, "bold")
-        )
-
-    # ========================================================
-    # HISTORIAL COMPACTO
-    # ========================================================
-
-    def _build_compact_history(self, parent):
-
-        cols = (
-            "hora",
-            "gases",
-            "temp",
-            "hum",
-            "estado"
-        )
-
-        tree = ttk.Treeview(
-            parent,
-            columns=cols,
-            show="headings",
-            height=5
-        )
-
-        for col, title, width in [
-            ("hora", "Hora", 90),
-            ("gases", "Gases", 90),
-            ("temp", "Temperatura °C", 120),
-            ("hum", "Humedad %", 100),
-            ("estado", "Estado", 100)
-        ]:
-
-            tree.heading(
-                col,
-                text=title
-            )
-
-            tree.column(
-                col,
-                width=width,
-                anchor="center"
-            )
-
-        tree.pack(
-            fill="both",
-            expand=True,
-            padx=5,
-            pady=5
-        )
-
-        for row in list(self.history)[-8:][::-1]:
-
-            tree.insert(
-                "",
-                "end",
-                values=(
-                    row["time"],
-                    row["gases"],
-                    f'{row["temp"]:.1f}',
-                    f'{row["hum"]:.1f}',
-                    row["state"]
-                )
-            )
-
-    def _build_stats(self, parent):
-
-        values = [
-            ("Mediciones registradas", str(len(self.history))),
-            ("Última lectura de gases", str(self.gases)),
-            ("Temperatura actual", f"{self.temperature:.1f} °C"),
-            ("Humedad actual", f"{self.humidity:.1f} %")
-        ]
-
-        for i, (name, value) in enumerate(values):
-
-            box = self._panel(
-                parent,
-                "#0a1928"
-            )
-
-            box.grid(
-                row=0,
-                column=i,
-                sticky="nsew",
-                padx=5,
-                pady=5
-            )
-
-            parent.grid_columnconfigure(
-                i,
-                weight=1
-            )
-
-            self._label(
-                box,
-                name,
-                8,
-                MUTED
-            ).pack(pady=(12, 4))
-
-            self._label(
-                box,
-                value,
-                16,
-                TEXT,
-                "bold"
-            ).pack(pady=(0, 12))
-
-    # ========================================================
-    # PÁGINA DE GRÁFICAS
+    # PÁGINA DE GRÁFICAS COMPLETAS
     # ========================================================
 
     def _build_graphs_page(self):
-
-        page = tk.Frame(
-            self.content,
-            bg=BG
-        )
-
-        page.grid(
-            row=0,
-            column=0,
-            sticky="nsew",
-            padx=20,
-            pady=18
-        )
-
+        page = tk.Frame(self.content, bg=BG)
+        page.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
         page.grid_columnconfigure(0, weight=1)
+        page.grid_rowconfigure(1, weight=1)
+        page.grid_rowconfigure(2, weight=1)
 
-        self._label(
-            page,
-            "Gráficas de monitoreo",
-            18,
-            TEXT,
-            "bold"
-        ).pack(anchor="w")
+        header = tk.Frame(page, bg=BG)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        self._label(header, "GRÁFICAS EN VIVO", 11, TEXT, "bold").pack(side="left")
 
-        self._label(
-            page,
-            "Tendencia de las variables recibidas desde el ESP32",
-            9,
-            MUTED
-        ).pack(
-            anchor="w",
-            pady=(3, 15)
-        )
+        self._make_btn(
+            header, "Limpiar", self._clear_history, "#10273e", CYAN, "#173857",
+            (FONT, 8, "bold"), padx=9, pady=2, border=BORDER
+        ).pack(side="right")
 
-        self.chart_canvases = {}
+        self.chart_canvases.clear()
+        self.chart_hover_x.clear()
 
-        for key, title, color, unit in [
-            ("gases", "Gases · MQ-135", YELLOW, "ADC"),
-            ("temp", "Temperatura · DHT11", BLUE, "°C"),
-            ("hum", "Humedad · DHT11", PURPLE, "%")
-        ]:
+        p_gas = self._panel(page, "#0a1928")
+        p_gas.grid(row=1, column=0, sticky="nsew", pady=(0, 5))
+        self._label(p_gas, "● MQ-2 (ADC)", 8, YELLOW, "bold").pack(anchor="w", padx=8, pady=(3, 0))
+        c_gas = tk.Canvas(p_gas, bg="#0a1928", highlightthickness=0, cursor="crosshair")
+        c_gas.pack(fill="both", expand=True, padx=4, pady=3)
+        self.chart_canvases["gases"] = c_gas
+        c_gas.bind("<Configure>", lambda e: self._draw_chart(e.widget, "gases", YELLOW, "ADC"))
+        c_gas.bind("<Motion>", lambda e: self._on_chart_hover("gases", e.x, YELLOW, "ADC"))
+        c_gas.bind("<Leave>", lambda e: self._on_chart_leave("gases", YELLOW, "ADC"))
 
-            panel = self._panel(
-                page,
-                "#0a1928"
-            )
+        bottom = tk.Frame(page, bg=BG)
+        bottom.grid(row=2, column=0, sticky="nsew")
+        bottom.grid_columnconfigure(0, weight=1, uniform="g2")
+        bottom.grid_columnconfigure(1, weight=1, uniform="g2")
+        bottom.grid_rowconfigure(0, weight=1)
 
-            panel.pack(
-                fill="both",
-                expand=True,
-                pady=6
-            )
-
-            self._label(
-                panel,
-                title,
-                10,
-                color,
-                "bold"
-            ).pack(
-                anchor="w",
-                padx=14,
-                pady=(10, 0)
-            )
-
-            canvas = tk.Canvas(
-                panel,
-                height=190,
-                bg="#0a1928",
-                highlightthickness=0
-            )
-
-            canvas.pack(
-                fill="both",
-                expand=True,
-                padx=10,
-                pady=5
-            )
-
+        for idx, (key, title, color, unit) in enumerate([
+            ("temp", "● TEMPERATURA (°C)", BLUE, "°C"),
+            ("hum", "● HUMEDAD (%)", PURPLE, "%")
+        ]):
+            panel = self._panel(bottom, "#0a1928")
+            panel.grid(row=0, column=idx, sticky="nsew", padx=(0 if idx == 0 else 3, 3 if idx == 0 else 0))
+            self._label(panel, title, 8, color, "bold").pack(anchor="w", padx=8, pady=(3, 0))
+            canvas = tk.Canvas(panel, bg="#0a1928", highlightthickness=0, cursor="crosshair")
+            canvas.pack(fill="both", expand=True, padx=4, pady=3)
             self.chart_canvases[key] = canvas
+            canvas.bind("<Configure>", lambda event, k=key, col=color, u=unit: self._draw_chart(event.widget, k, col, u))
+            canvas.bind("<Motion>", lambda event, k=key, col=color, u=unit: self._on_chart_hover(k, event.x, col, u))
+            canvas.bind("<Leave>", lambda event, k=key, col=color, u=unit: self._on_chart_leave(k, col, u))
 
-            canvas.bind(
-                "<Configure>",
-                lambda event, k=key, col=color, u=unit:
-                self._draw_chart(event.widget, k, col, u)
-            )
+    def _on_chart_hover(self, key, x, color, unit):
+        self.chart_hover_x[key] = x
+        canvas = self.chart_canvases.get(key)
+        if self._alive(canvas):
+            self._draw_chart(canvas, key, color, unit)
 
-            self._draw_chart(
-                canvas,
-                key,
-                color,
-                unit
-            )
+    def _on_chart_leave(self, key, color, unit):
+        self.chart_hover_x.pop(key, None)
+        canvas = self.chart_canvases.get(key)
+        if self._alive(canvas):
+            self._draw_chart(canvas, key, color, unit)
+
+    def _clear_history(self):
+        self.history.clear()
+        self._refresh_visible_data()
+        self._update_dashboard()
+
+    def _draw_chart(self, canvas, key, color, unit):
+        if not self._alive(canvas):
+            return
+
+        canvas.delete("all")
+        w = max(canvas.winfo_width(), 220)
+        h = max(canvas.winfo_height(), 120)
+
+        left, right, top, bottom = 42, w - 12, 18, h - 20
+        ranges = {"gases": (0, 4095), "temp": (0, 50), "hum": (0, 100)}
+        minimum, maximum = ranges[key]
+
+        for i in range(5):
+            val = maximum - ((maximum - minimum) * i / 4)
+            y = top + ((bottom - top) * i / 4)
+            canvas.create_line(left, y, right, y, fill="#1b344a", width=1)
+            canvas.create_text(left - 5, y, text=f"{val:.0f}", anchor="e", fill=MUTED, font=(FONT, 7))
+
+        if key == "gases" and minimum <= self.threshold <= maximum:
+            ty = bottom - ((self.threshold - minimum) / (maximum - minimum)) * (bottom - top)
+            canvas.create_line(left, ty, right, ty, fill=RED, width=1, dash=(4, 3))
+
+        canvas.create_line(left, top, left, bottom, fill=BORDER)
+        canvas.create_line(left, bottom, right, bottom, fill=BORDER)
+
+        rows = list(self.history)
+        values = [float(row[key]) for row in rows]
+        if len(values) < 2:
+            return
+
+        values = [min(max(v, minimum), maximum) for v in values]
+        v_min, v_max = min(values), max(values)
+        v_avg = sum(values) / len(values)
+
+        points = []
+        coords_list = []
+        n_minus_1 = len(values) - 1
+        span_x = right - left
+        span_y = bottom - top
+        span_val = maximum - minimum
+
+        for i, val in enumerate(values):
+            x = left + (i * span_x / n_minus_1)
+            y = bottom - ((val - minimum) / span_val) * span_y
+            points.extend((x, y))
+            coords_list.append((x, y, val, rows[i]["time"]))
+
+        fill_tint = "#1b2836" if key == "gases" else "#0f2940"
+        canvas.create_polygon(*([left, bottom] + points + [right, bottom]), fill=fill_tint, outline="")
+        canvas.create_line(*points, fill=color, width=2)
+
+        lx, ly = points[-2], points[-1]
+        canvas.create_oval(lx - 3.5, ly - 3.5, lx + 3.5, ly + 3.5, fill=color, outline=TEXT)
+
+        stats_txt = f"Mín {v_min:.1f}  ·  Prom {v_avg:.1f}  ·  Máx {v_max:.1f}  ·  {values[-1]:.1f} {unit}"
+        canvas.create_text(right, top - 9, text=stats_txt, anchor="e", fill=color, font=(FONT, 8, "bold"))
+
+        hx = self.chart_hover_x.get(key)
+        if hx is not None and left <= hx <= right:
+            idx = max(0, min(n_minus_1, int(round(((hx - left) / span_x) * n_minus_1))))
+            sx, sy, sval, stime = coords_list[idx]
+
+            canvas.create_line(sx, top, sx, bottom, fill=CYAN, width=1, dash=(2, 2))
+            canvas.create_oval(sx - 4.5, sy - 4.5, sx + 4.5, sy + 4.5, fill=CYAN, outline=TEXT, width=1.5)
+
+            tx = min(max(sx, left + 52), right - 52)
+            ty = max(sy - 14, top + 9)
+            canvas.create_rectangle(tx - 50, ty - 8, tx + 50, ty + 8, fill="#081725", outline=CYAN)
+            canvas.create_text(tx, ty, text=f"{stime} · {sval:.1f} {unit}", fill=TEXT, font=(FONT, 8, "bold"))
+
+        canvas.create_text(left, bottom + 10, text=rows[0]["time"], anchor="w", fill=MUTED, font=(FONT, 7))
+        canvas.create_text(right, bottom + 10, text=rows[-1]["time"], anchor="e", fill=MUTED, font=(FONT, 7))
 
     # ========================================================
-    # PÁGINA DE HISTORIAL
+    # TABLA DE DATOS Y EXPORTACIÓN CSV
     # ========================================================
 
     def _build_history_page(self):
-
-        page = tk.Frame(
-            self.content,
-            bg=BG
-        )
-
-        page.grid(
-            row=0,
-            column=0,
-            sticky="nsew",
-            padx=20,
-            pady=18
-        )
-
+        page = tk.Frame(self.content, bg=BG)
+        page.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
         page.grid_columnconfigure(0, weight=1)
+        page.grid_rowconfigure(1, weight=1)
 
-        self._label(
-            page,
-            "Historial de mediciones",
-            18,
-            TEXT,
-            "bold"
-        ).pack(anchor="w")
+        top = tk.Frame(page, bg=BG)
+        top.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        self._label(top, "REGISTRO DE MUESTRAS", 11, TEXT, "bold").pack(side="left")
 
-        self._label(
-            page,
-            "Registro local de lecturas recibidas durante esta sesión",
-            9,
-            MUTED
-        ).pack(
-            anchor="w",
-            pady=(3, 12)
-        )
-
-        actions = tk.Frame(
-            page,
-            bg=BG
-        )
-
-        actions.pack(
-            fill="x",
-            pady=(0, 8)
-        )
-
-        tk.Button(
-            actions,
-            text="Exportar CSV",
-            command=self._export_csv,
-            bg="#075d91",
-            fg="white",
-            relief="flat",
-            padx=14,
-            pady=7,
-            font=(FONT, 9, "bold"),
-            cursor="hand2"
+        self._make_btn(
+            top, "Exportar CSV", self._export_csv, "#075d91", "white", "#087dbb",
+            (FONT, 8, "bold"), padx=10, pady=3, border=CYAN
         ).pack(side="right")
 
+        table_panel = self._panel(page, PANEL)
+        table_panel.grid(row=1, column=0, sticky="nsew")
+        table_panel.grid_rowconfigure(0, weight=1)
+        table_panel.grid_columnconfigure(0, weight=1)
+
         self.history_tree = ttk.Treeview(
-            page,
-            columns=(
-                "hora",
-                "gases",
-                "temp",
-                "hum",
-                "mode",
-                "state"
-            ),
+            table_panel,
+            columns=("hora", "gases", "temp", "hum", "mode", "state"),
             show="headings"
         )
-
         for col, title, width in [
             ("hora", "Hora", 110),
-            ("gases", "Gases", 100),
-            ("temp", "Temperatura °C", 130),
-            ("hum", "Humedad %", 110),
+            ("gases", "MQ-2", 110),
+            ("temp", "Temp °C", 110),
+            ("hum", "Hum %", 110),
             ("mode", "Modo", 100),
-            ("state", "Estado", 120)
+            ("state", "Estado", 110)
         ]:
+            self.history_tree.heading(col, text=title)
+            self.history_tree.column(col, width=width, anchor="center")
 
-            self.history_tree.heading(
-                col,
-                text=title
-            )
-
-            self.history_tree.column(
-                col,
-                width=width,
-                anchor="center"
-            )
-
-        self.history_tree.pack(
-            fill="both",
-            expand=True
-        )
-
+        self.history_tree.grid(row=0, column=0, sticky="nsew")
         self._refresh_history_tree()
 
-    # ========================================================
-    # CONFIGURACIÓN
-    # ========================================================
+    def _refresh_history_tree(self):
+        history_tree = getattr(self, "history_tree", None)
+        if not self._alive(history_tree):
+            return
+        history_tree.delete(*history_tree.get_children())
+        for row in list(self.history)[::-1]:
+            history_tree.insert("", "end", values=(
+                row["time"], row["gases"], f'{row["temp"]:.1f}',
+                f'{row["hum"]:.1f}', row.get("mode", self.mode), row["state"]
+            ))
 
-    def _build_settings_page(self):
-
-        page = tk.Frame(
-            self.content,
-            bg=BG
-        )
-
-        page.grid(
-            row=0,
-            column=0,
-            sticky="nsew",
-            padx=20,
-            pady=18
-        )
-
-        self._label(
-            page,
-            "Configuración",
-            18,
-            TEXT,
-            "bold"
-        ).pack(anchor="w")
-
-        self._label(
-            page,
-            "Parámetros de operación del sistema",
-            9,
-            MUTED
-        ).pack(
-            anchor="w",
-            pady=(3, 16)
-        )
-
-        panel = self._panel(
-            page,
-            "#0b1b2b"
-        )
-
-        panel.pack(
-            fill="x",
-            pady=5
-        )
-
-        self._label(
-            panel,
-            "Umbral de gases",
-            11,
-            TEXT,
-            "bold"
-        ).pack(
-            anchor="w",
-            padx=18,
-            pady=(16, 4)
-        )
-
-        self._label(
-            panel,
-            "Valor a partir del cual el sistema activa el estado de alerta.",
-            9,
-            MUTED
-        ).pack(
-            anchor="w",
-            padx=18
-        )
-
-        row = tk.Frame(
-            panel,
-            bg="#0b1b2b"
-        )
-
-        row.pack(
-            fill="x",
-            padx=18,
-            pady=12
-        )
-
-        tk.Scale(
-            row,
-            from_=100,
-            to=3000,
-            orient="horizontal",
-            variable=self.threshold_var,
-            command=self._threshold_changed,
-            bg="#0b1b2b",
-            fg=CYAN,
-            troughcolor="#1b344a",
-            activebackground=GREEN,
-            highlightthickness=0,
-            showvalue=True,
-            length=400
-        ).pack(side="left")
-
-        self._label(
-            row,
-            "ADC",
-            9,
-            MUTED
-        ).pack(
-            side="left",
-            padx=12
-        )
+    def _export_csv(self):
+        if not self.history:
+            return
+        os.makedirs("registros", exist_ok=True)
+        path = os.path.join("registros", "mediciones.csv")
+        with open(path, "w", newline="", encoding="utf-8") as file:
+            writer = csv.writer(file)
+            writer.writerow(["hora", "gases_mq2_adc", "temperatura_c", "humedad_pct", "modo", "sustancia", "estado"])
+            for row in self.history:
+                writer.writerow([
+                    row["time"], row["gases"], row["temp"],
+                    row["hum"], row.get("mode", self.mode), row.get("target", self.target_gas), row["state"]
+                ])
+        messagebox.showinfo("CSV", os.path.abspath(path))
 
     # ========================================================
-    # ACERCA DE
-    # ========================================================
-
-    def _build_about_page(self):
-
-        page = tk.Frame(
-            self.content,
-            bg=BG
-        )
-
-        page.grid(
-            row=0,
-            column=0,
-            sticky="nsew",
-            padx=20,
-            pady=18
-        )
-
-        self._label(
-            page,
-            "Monitor de Calidad del Aire",
-            19,
-            TEXT,
-            "bold"
-        ).pack(anchor="w")
-
-        self._label(
-            page,
-            "Sistema de adquisición y supervisión basado en ESP32",
-            10,
-            CYAN
-        ).pack(
-            anchor="w",
-            pady=(4, 18)
-        )
-
-        panel = self._panel(
-            page,
-            "#0b1b2b"
-        )
-
-        panel.pack(fill="x")
-
-        details = [
-            "Microcontrolador: ESP32 DevKit V1",
-            "Sensor de gases: MQ-135 (lectura analógica)",
-            "Sensor ambiental: DHT11 (temperatura y humedad)",
-            "Actuadores: buzzer, LED verde, LED rojo y ventilador",
-            "Comunicación: puerto serial USB a 115200 baudios"
-        ]
-
-        for item in details:
-
-            self._label(
-                panel,
-                "•  " + item,
-                10,
-                TEXT
-            ).pack(
-                anchor="w",
-                padx=18,
-                pady=8
-            )
-
-    # ========================================================
-    # COMUNICACIÓN SERIAL
+    # COMUNICACIÓN SERIAL Y BUCLE DE ANIMACIÓN RÁPIDA
     # ========================================================
 
     def _toggle_connection(self):
-
         if not self.connected:
-
             port = self.port.get().strip()
-
             if not port:
-
                 ports = self._available_ports()
-
                 if not ports:
-
-                    messagebox.showwarning(
-                        "Puerto serial",
-                        "No se encontró un puerto COM disponible."
-                    )
-
                     return
-
                 port = ports[0]
                 self.port.set(port)
 
             try:
-
-                resultado = self.serial.conectar(port)
-
-                if not resultado:
-
-                    self.connected = False
-
-                    messagebox.showerror(
-                        "Error de conexión",
-                        f"No fue posible conectar con {port}."
-                    )
-
+                if not self.serial.conectar(port):
                     return
 
                 self.connected = True
-
-                self.connection_badge.configure(
-                    text="●  Conectado",
-                    fg=GREEN
-                )
-
-                self.connect_button.configure(
-                    text="Desconectar",
-                    bg="#7b2940"
-                )
-
-                self.sidebar_status.configure(
-                    text="●  ESP32 conectado\n\n●  Esperando mediciones"
-                )
-
-                self._log_event(
-                    f"Conexión establecida en {port}"
-                )
-
+                self.serial_buffer = ""
+                self.connection_badge.configure(text="● ON", fg=GREEN)
+                self._style_btn(self.connect_button, "#7b2940", "white", "#96334f", RED)
+                self.connect_button.configure(text="Desconectar")
+                self._send(f"THRESHOLD,{4095 - self.threshold}")
             except Exception as exc:
-
                 self.connected = False
-
-                messagebox.showerror(
-                    "Error de conexión",
-                    str(exc)
-                )
-
+                messagebox.showerror("Serial", str(exc))
         else:
-
             try:
                 self.serial.desconectar()
             except Exception:
                 pass
-
             self.connected = False
-
-            self.connection_badge.configure(
-                text="●  Desconectado",
-                fg=YELLOW
-            )
-
-            self.connect_button.configure(
-                text="Conectar",
-                bg="#075d91"
-            )
-
-            self.sidebar_status.configure(
-                text="●  ESP32 desconectado"
-            )
-
-            self._log_event(
-                "Conexión serial cerrada"
-            )
+            self.connection_badge.configure(text="● OFF", fg=YELLOW)
+            self._style_btn(self.connect_button, "#075d91", "white", "#087dbb", CYAN)
+            self.connect_button.configure(text="Conectar")
 
     def _send(self, command):
-
         if not self.connected:
-
-            messagebox.showwarning(
-                "Sin conexión",
-                "Conecta el ESP32 antes de enviar comandos."
-            )
-
             return False
-
         try:
-
-            resultado = self.serial.enviar(command)
-
-            if resultado is False:
-
-                self._log_event(
-                    f"No se pudo enviar: {command}"
-                )
-
-                return False
-
-            return True
-
-        except Exception as exc:
-
-            self._log_event(
-                f"Error al enviar comando: {exc}"
-            )
-
+            return self.serial.enviar(command) is not False
+        except Exception:
             return False
-
-    # ========================================================
-    # CONTROL DE MODO
-    # ========================================================
 
     def _set_mode(self, mode):
-
-        if mode not in ("AUTO", "MANUAL"):
-            return
-
-        if self._send(f"MODE,{mode}"):
-
-            self._log_event(
-                f"Solicitud de cambio a modo {mode}"
-            )
+        if mode in ("AUTO", "MANUAL") and self._send(f"MODE,{mode}"):
+            self.mode = mode
+            self._update_mode_buttons()
 
     def _update_mode_buttons(self):
-
-        if not hasattr(self, "auto_btn"):
+        auto_btn = getattr(self, "auto_btn", None)
+        manual_btn = getattr(self, "manual_btn", None)
+        if not (self._alive(auto_btn) and self._alive(manual_btn)):
             return
 
-        self.auto_btn.configure(
-            bg="#087c62" if self.mode == "AUTO" else "#122e48",
-            fg="white" if self.mode == "AUTO" else TEXT
-        )
-
-        self.manual_btn.configure(
-            bg="#087c62" if self.mode == "MANUAL" else "#122e48",
-            fg="white" if self.mode == "MANUAL" else TEXT
-        )
-
-    # ========================================================
-    # UMBRAL
-    # ========================================================
+        if self.mode == "AUTO":
+            self._style_btn(auto_btn, "#087c62", "white", "#0a9b75", GREEN)
+            self._style_btn(manual_btn, "#10273e", TEXT, "#183b5c", BORDER)
+        else:
+            self._style_btn(auto_btn, "#10273e", TEXT, "#183b5c", BORDER)
+            self._style_btn(manual_btn, "#087c62", "white", "#0a9b75", GREEN)
 
     def _threshold_changed(self, value):
-
         self.threshold = int(float(value))
+        matched = next((k for k, v in GAS_PROFILES.items() if v == self.threshold), "Manual")
+        self.target_gas = matched
+        for name, c in self.profile_canvases.items():
+            self._draw_substance_icon(c, name, name == self.target_gas)
 
-        if hasattr(self, "threshold_value"):
+        if "gases" in self.sensor_cards and self._alive(self.sensor_cards["gases"]["unit"]):
+            volt = self._adc_to_voltage(self.gases)
+            self.sensor_cards["gases"]["unit"].configure(text=f"{volt:.2f}V · {self.target_gas}")
 
-            self.threshold_value.configure(
-                text=str(self.threshold)
-            )
+        thresh_lbl = getattr(self, "threshold_value", None)
+        if self._alive(thresh_lbl):
+            thresh_lbl.configure(text=f"{self.threshold}")
 
-        self._draw_gauge()
-
+        self._update_gauge_needle()
         if self.connected:
-
-            self._send(
-                f"THRESHOLD,{self.threshold}"
-            )
-
-    # ========================================================
-    # CONTROL INDIVIDUAL DE ACTUADORES
-    # ========================================================
+            self._send(f"THRESHOLD,{4095 - self.threshold}")
 
     def _toggle_actuator(self, key):
-
         if self.mode != "MANUAL":
-
-            messagebox.showinfo(
-                "Modo automático",
-                "Cambia a modo Manual para controlar los actuadores."
-            )
-
-            return
+            self._set_mode("MANUAL")
 
         actuators = {
             "buzzer": ("BUZZER", self.buzzer),
@@ -2380,457 +1188,164 @@ class AirMonitorApp:
             "green": ("LED_GREEN", self.led_green),
             "red": ("LED_RED", self.led_red)
         }
-
-        if key not in actuators:
-            return
-
-        command, current = actuators[key]
-
-        value = 0 if current else 1
-
-        self._send(
-            f"{command},{value}"
-        )
-
-    # ========================================================
-    # RECEPCIÓN DE DATOS
-    # ========================================================
+        if key in actuators:
+            cmd, current = actuators[key]
+            self._send(f"{cmd},{0 if current else 1}")
 
     def _poll_serial(self):
-
         if not self.running:
             return
 
+        self.anim_tick += 1
+        if self.fan:
+            self.fan_angle = (self.fan_angle + 18.0) % 360.0
+
+        data_updated = False
         if self.connected:
-
             try:
-
                 received = self.serial.recibir()
-
                 if received:
-
                     if isinstance(received, bytes):
+                        received = received.decode("utf-8", errors="ignore")
+                    if isinstance(received, str) and "\n" in (self.serial_buffer + received):
+                        self.serial_buffer += received
+                        lines = self.serial_buffer.split("\n")
+                        self.serial_buffer = lines.pop()
+                        for line in lines:
+                            if self._parse_line(line.strip()):
+                                data_updated = True
+                    elif isinstance(received, str):
+                        self.serial_buffer += received
+            except Exception:
+                pass
 
-                        received = received.decode(
-                            "utf-8",
-                            errors="ignore"
-                        )
+        if data_updated:
+            self._update_dashboard()
+            self._refresh_visible_data()
+        elif self.active_section == "Panel":
+            snapshot = (self.buzzer, self.fan, self.led_green, self.led_red)
+            if self.buzzer or self.fan or snapshot != self._last_actuator_snapshot:
+                self._last_actuator_snapshot = snapshot
+                for k, c in self.actuator_canvases.items():
+                    self._draw_actuator_icon(c, k, self._get_actuator_state(k))
 
-                    if isinstance(received, str):
-
-                        for line in received.splitlines():
-
-                            self._parse_line(
-                                line.strip()
-                            )
-
-                    elif isinstance(received, (list, tuple)):
-
-                        for line in received:
-
-                            self._parse_line(
-                                str(line).strip()
-                            )
-
-            except Exception as exc:
-
-                self._log_event(
-                    f"Error serial: {exc}"
-                )
-
-        self.root.after(
-            100,
-            self._poll_serial
-        )
+        self._poll_job = self.root.after(20, self._poll_serial)
 
     def _parse_line(self, line):
-
         if not line.startswith("DATA,"):
-            return
+            return False
 
-        parts = [
-            part.strip()
-            for part in line.split(",")
-        ]
-
+        parts = line.split(",")
         if len(parts) != 11:
-            return
+            return False
 
         try:
-
-            gases = int(float(parts[1]))
+            raw_gases = int(float(parts[1]))
             temperature = float(parts[2])
             humidity = float(parts[3])
+            mode = parts[4].strip().upper()
+            raw_threshold = int(float(parts[5]))
+            buzzer = 1 if int(float(parts[6])) else 0
+            led_green = 1 if int(float(parts[7])) else 0
+            led_red = 1 if int(float(parts[8])) else 0
+            fan = 1 if int(float(parts[9])) else 0
+            general_state = parts[10].strip().upper()
 
-            mode = parts[4].upper()
-
-            threshold = int(float(parts[5]))
-
-            buzzer = int(float(parts[6]))
-            led_green = int(float(parts[7]))
-            led_red = int(float(parts[8]))
-            fan = int(float(parts[9]))
-
-            general_state = parts[10].upper()
-
+            if not (0 <= raw_gases <= 4095):
+                return False
+            if not (-40.0 <= temperature <= 85.0):
+                return False
+            if not (0.0 <= humidity <= 100.0):
+                return False
             if mode not in ("AUTO", "MANUAL"):
-                return
+                return False
 
-            # Actualizar variables
-            self.gases = gases
+            self.gases = 4095 - raw_gases
             self.temperature = temperature
             self.humidity = humidity
-
             self.mode = mode
-            self.threshold = threshold
-
+            if 0 <= raw_threshold <= 4095:
+                self.threshold = 4095 - raw_threshold
             self.buzzer = buzzer
             self.led_green = led_green
             self.led_red = led_red
             self.fan = fan
-
             self.general_state = general_state
+            self.last_update = datetime.now().strftime("%H:%M:%S")
 
-            self.last_update = datetime.now().strftime(
-                "%H:%M:%S"
-            )
-
-            # Guardar medición
-            record = {
+            self.history.append({
                 "time": self.last_update,
                 "gases": self.gases,
                 "temp": self.temperature,
                 "hum": self.humidity,
                 "mode": self.mode,
+                "target": self.target_gas,
                 "state": self.general_state
-            }
-
-            self.history.append(record)
-
-            self._update_dashboard()
-            self._refresh_visible_data()
+            })
+            return True
 
         except (ValueError, IndexError):
-            return
+            return False
 
     # ========================================================
-    # ACTUALIZACIÓN DEL DASHBOARD
+    # ACTUALIZACIÓN DE VISTAS
     # ========================================================
 
     def _update_dashboard(self):
+        if self.sensor_cards and self._alive(self.sensor_cards["gases"]["value"]):
+            volt = self._adc_to_voltage(self.gases)
+            self.sensor_cards["gases"]["value"].configure(text=str(self.gases))
+            self.sensor_cards["gases"]["unit"].configure(text=f"{volt:.2f}V · {self.target_gas}")
+            self.sensor_cards["temp"]["value"].configure(text=f"{self.temperature:.1f}")
+            self.sensor_cards["hum"]["value"].configure(text=f"{self.humidity:.1f}")
 
-        if not hasattr(self, "sensor_cards"):
-            return
+            state_color = GREEN if self.general_state == "NORMAL" else RED if self.general_state == "ALERTA" else YELLOW
+            self.sensor_cards["state"]["value"].configure(text=self.general_state, fg=state_color, font=(FONT, 15, "bold"))
+            self.sensor_cards["state"]["unit"].configure(text=self.mode)
+            self._update_sensor_card_visuals()
 
-        self.sensor_cards["gases"]["value"].configure(
-            text=str(self.gases)
-        )
+        for name, c in self.profile_canvases.items():
+            self._draw_substance_icon(c, name, name == self.target_gas)
 
-        self.sensor_cards["temp"]["value"].configure(
-            text=f"{self.temperature:.1f}"
-        )
+        self._update_gauge_needle()
 
-        self.sensor_cards["hum"]["value"].configure(
-            text=f"{self.humidity:.1f}"
-        )
+        self._last_actuator_snapshot = (self.buzzer, self.fan, self.led_green, self.led_red)
+        for k, c in self.actuator_canvases.items():
+            self._draw_actuator_icon(c, k, self._get_actuator_state(k))
 
-        if self.general_state == "NORMAL":
-
-            state_color = GREEN
-
-        elif self.general_state == "ALERTA":
-
-            state_color = RED
-
-        else:
-
-            state_color = YELLOW
-
-        self.sensor_cards["state"]["value"].configure(
-            text=self.general_state,
-            fg=state_color,
-            font=(FONT, 15, "bold")
-        )
-
-        self._draw_gauge()
-
-        # Estado de actuadores
-        if hasattr(self, "actuator_labels"):
-
-            actuator_states = [
-                ("buzzer", self.buzzer),
-                ("fan", self.fan),
-                ("green", self.led_green),
-                ("red", self.led_red)
-            ]
-
-            for key, value in actuator_states:
-
-                if key in self.actuator_labels:
-
-                    self.actuator_labels[key].configure(
-                        text="ON" if value else "OFF",
-                        fg=GREEN if value else MUTED
-                    )
-
-        # Actualizar modo
         self._update_mode_buttons()
 
-        # Umbral
-        if hasattr(self, "threshold_value"):
-
-            self.threshold_value.configure(
-                text=str(self.threshold)
-            )
-
+        thresh_lbl = getattr(self, "threshold_value", None)
+        if self._alive(thresh_lbl):
+            thresh_lbl.configure(text=f"{self.threshold}")
         if self.threshold_var.get() != self.threshold:
-
-            self.threshold_var.set(
-                self.threshold
-            )
-
-        # Pie de página
-        if hasattr(self, "footer_time"):
-
-            self.footer_time.configure(
-                text=f"◷  Última actualización: {self.last_update}"
-            )
-
-            self.footer_records.configure(
-                text=f"▤  Registros: {len(self.history)}"
-            )
-
-        # Estado lateral
-        if self.connected:
-
-            self.sidebar_status.configure(
-                text="●  ESP32 conectado\n\n●  Sensores activos"
-            )
-
-        else:
-
-            self.sidebar_status.configure(
-                text="●  ESP32 desconectado"
-            )
-
-    # ========================================================
-    # ACTUALIZAR INFORMACIÓN VISIBLE
-    # ========================================================
+            self.threshold_var.set(self.threshold)
 
     def _refresh_visible_data(self):
-
-        if self.active_section == "Inicio":
-
-            if self.bottom_tab == "Gráficas en tiempo real":
-
-                for key, color, unit in [
-                    ("gases", YELLOW, "ADC"),
-                    ("temp", BLUE, "°C"),
-                    ("hum", PURPLE, "%")
-                ]:
-
-                    canvas = self.chart_canvases.get(key)
-
-                    if canvas and canvas.winfo_exists():
-
-                        self._draw_chart(
-                            canvas,
-                            key,
-                            color,
-                            unit
-                        )
-
-            elif self.bottom_tab == "Historial de datos":
-
-                self._render_bottom_tab()
-
-            elif self.bottom_tab == "Estadísticas":
-
-                self._render_bottom_tab()
-
-        elif self.active_section == "Gráficas":
-
-            for key, color, unit in [
-                ("gases", YELLOW, "ADC"),
-                ("temp", BLUE, "°C"),
-                ("hum", PURPLE, "%")
-            ]:
-
+        if self.active_section == "Gráficas":
+            for key, color, unit in [("gases", YELLOW, "ADC"), ("temp", BLUE, "°C"), ("hum", PURPLE, "%")]:
                 canvas = self.chart_canvases.get(key)
-
-                if canvas and canvas.winfo_exists():
-
-                    self._draw_chart(
-                        canvas,
-                        key,
-                        color,
-                        unit
-                    )
-
-        elif self.active_section == "Historial":
-
+                if self._alive(canvas):
+                    self._draw_chart(canvas, key, color, unit)
+        elif self.active_section == "Datos":
             self._refresh_history_tree()
 
-    # ========================================================
-    # ACTUALIZAR TABLA DE HISTORIAL
-    # ========================================================
-
-    def _refresh_history_tree(self):
-
-        if not hasattr(self, "history_tree"):
-            return
-
-        if not self.history_tree.winfo_exists():
-            return
-
-        for item in self.history_tree.get_children():
-
-            self.history_tree.delete(item)
-
-        for row in list(self.history)[::-1]:
-
-            self.history_tree.insert(
-                "",
-                "end",
-                values=(
-                    row["time"],
-                    row["gases"],
-                    f'{row["temp"]:.1f}',
-                    f'{row["hum"]:.1f}',
-                    row.get("mode", self.mode),
-                    row["state"]
-                )
-            )
-
-    # ========================================================
-    # EXPORTAR CSV
-    # ========================================================
-
-    def _export_csv(self):
-
-        if not self.history:
-
-            messagebox.showinfo(
-                "Historial",
-                "Todavía no hay mediciones para exportar."
-            )
-
-            return
-
-        os.makedirs(
-            "registros",
-            exist_ok=True
-        )
-
-        path = os.path.join(
-            "registros",
-            "mediciones.csv"
-        )
-
-        with open(
-            path,
-            "w",
-            newline="",
-            encoding="utf-8"
-        ) as file:
-
-            writer = csv.writer(file)
-
-            writer.writerow([
-                "hora",
-                "gases_mq135",
-                "temperatura_c",
-                "humedad_pct",
-                "modo",
-                "estado"
-            ])
-
-            for row in self.history:
-
-                writer.writerow([
-                    row["time"],
-                    row["gases"],
-                    row["temp"],
-                    row["hum"],
-                    row.get("mode", self.mode),
-                    row["state"]
-                ])
-
-        messagebox.showinfo(
-            "Exportación",
-            f"Historial guardado en:\n{os.path.abspath(path)}"
-        )
-
-    # ========================================================
-    # REGISTRO DE EVENTOS
-    # ========================================================
-
-    def _log_event(self, message):
-
-        self.events.append((
-            datetime.now().strftime("%H:%M:%S"),
-            message
-        ))
-
-    # ========================================================
-    # ANIMACIONES
-    # ========================================================
-
-    def _animate(self):
-
-        if not self.running:
-            return
-
-        if (
-            hasattr(self, "device_canvas")
-            and self.device_canvas.winfo_exists()
-        ):
-
-            self._draw_device()
-
-        if (
-            hasattr(self, "gauge")
-            and self.gauge.winfo_exists()
-        ):
-
-            self._draw_gauge()
-
-        self.root.after(
-            1200,
-            self._animate
-        )
-
-    # ========================================================
-    # CERRAR APLICACIÓN
-    # ========================================================
-
     def _close(self):
-
         self.running = False
-
+        if self._poll_job is not None:
+            try:
+                self.root.after_cancel(self._poll_job)
+            except Exception:
+                pass
         if self.connected:
-
             try:
                 self.serial.desconectar()
             except Exception:
                 pass
-
-        try:
-            self.content_canvas.unbind_all("<MouseWheel>")
-        except Exception:
-            pass
-
         self.root.destroy()
 
 
-# ============================================================
-# EJECUCIÓN
-# ============================================================
-
 if __name__ == "__main__":
-
     root = tk.Tk()
-
     app = AirMonitorApp(root)
-
     root.mainloop()
